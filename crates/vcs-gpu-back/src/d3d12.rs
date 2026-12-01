@@ -39,7 +39,7 @@ use windows::Win32::Graphics::Dxgi::{
     IDXGISwapChain3,
 };
 use windows::Win32::Graphics::Dxgi::{
-    DXGI_ERROR_DEVICE_REMOVED, DXGI_ERROR_DEVICE_RESET, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+    DXGI_ERROR_DEVICE_REMOVED, DXGI_FEATURE_PRESENT_ALLOW_TEARING,
 };
 use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 use windows::core::Interface;
@@ -54,7 +54,10 @@ use crate::present::{PresentOutcome, Presenter};
 use crate::ring::{Ring, RingFull};
 
 fn failed(what: &'static str) -> impl Fn(windows::core::Error) -> HostError {
-    move |e| HostError::Failed(what, e.code().0)
+    move |e| {
+        crate::removed::check(what, e.code().0);
+        HostError::Failed(what, e.code().0)
+    }
 }
 
 fn read<T>(l: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
@@ -965,6 +968,7 @@ impl Host for D3d12Host {
         for &(f, v) in targets {
             let c = self.completed(f);
             if c == LOST {
+                crate::removed::check("a fence's completed value (wait)", DXGI_ERROR_DEVICE_REMOVED.0);
                 return Err(HostError::Lost);
             }
             if c >= v {
@@ -1034,6 +1038,7 @@ pub(crate) fn wait_fence(fence: &ID3D12Fence, value: u64, timeout: Duration) -> 
     unsafe {
         let c = fence.GetCompletedValue();
         if c == LOST {
+            crate::removed::check("a fence's completed value (wait)", DXGI_ERROR_DEVICE_REMOVED.0);
             return Err(HostError::Lost);
         }
         if c >= value {
@@ -1288,6 +1293,35 @@ impl Drop for SwapChain {
     }
 }
 
+/// Whether D3D12 takes a render-target or depth view in `format` of `resource` (its
+/// format, a fully typed member of its family, or a format it was made castable to), and
+/// of mip `mip` and layer `slice`: a view it refuses removes the device under the debug
+/// layer, so it is checked before it is made.
+///
+/// # Errors
+/// The reason it does not.
+pub fn target_view_ok(resource: &ID3D12Resource, format: DXGI_FORMAT, mip: u32, slice: u32) -> Result<(), &'static str> {
+    let r = vcs_desc::d3d12::facts(resource);
+    vcs_desc::check::format(&r, format.0 as u32).map_err(|e| e.0)?;
+    if mip >= r.mips.max(1) {
+        return Err("a target view's mip past its texture's");
+    }
+    if slice >= r.depth_or_array.max(1) {
+        return Err("a target view's layer past its texture's");
+    }
+    Ok(())
+}
+
+/// The device's casting interface, if it makes resources castable to formats outside
+/// their family (`RelaxedFormatCastingSupported`, with enhanced barriers: such resources
+/// are made in the common layout, which both barrier models take).
+fn castable_device(device: &ID3D12Device) -> Option<ID3D12Device10> {
+    let mut o = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+    // SAFETY: a feature structure of its size.
+    let ok = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS12, (&raw mut o).cast(), size_of_val(&o) as u32) }.is_ok();
+    (ok && o.RelaxedFormatCastingSupported.as_bool() && o.EnhancedBarriersSupported.as_bool()).then(|| device.cast().ok()).flatten()
+}
+
 /// The host's copy of a title texture the card writes, in the common state (the graph
 /// declares title resources common; an enhanced host takes legacy-made resources only
 /// from there).
@@ -1321,19 +1355,62 @@ pub fn title_texture(
     };
     let tries = d.host_flag_tries();
     let mut refused = None;
+    // The console views a texture in any format of its size; the host, where it can, is
+    // told so at creation (otherwise views stay within the format's family).
+    let castable: Vec<DXGI_FORMAT> = match castable_device(device) {
+        Some(_) => vcs_desc::formats::castable_formats(desc.Format.0 as u32).into_iter().map(|f| DXGI_FORMAT(f as i32)).collect(),
+        None => Vec::new(),
+    };
     for (i, &flags) in tries.iter().enumerate() {
         desc.Flags = D3D12_RESOURCE_FLAGS(flags as i32);
         let mut out: Option<ID3D12Resource> = None;
-        // SAFETY: plain resource creation.
-        let made = unsafe {
-            device.CreateCommittedResource(
-                &raw const props,
-                D3D12_HEAP_FLAG_NONE,
-                &raw const desc,
-                D3D12_RESOURCE_STATE_COMMON,
-                None,
-                &raw mut out,
-            )
+        let made = match castable_device(device).filter(|_| !castable.is_empty()) {
+            Some(d10) => {
+                let desc1 = D3D12_RESOURCE_DESC1 {
+                    Dimension: desc.Dimension,
+                    Alignment: desc.Alignment,
+                    Width: desc.Width,
+                    Height: desc.Height,
+                    DepthOrArraySize: desc.DepthOrArraySize,
+                    MipLevels: desc.MipLevels,
+                    Format: desc.Format,
+                    SampleDesc: desc.SampleDesc,
+                    Layout: desc.Layout,
+                    Flags: desc.Flags,
+                    ..Default::default()
+                };
+                // SAFETY: plain resource creation; the castable list outlives the call.
+                let r = unsafe {
+                    d10.CreateCommittedResource3(
+                        &raw const props,
+                        D3D12_HEAP_FLAG_NONE,
+                        &raw const desc1,
+                        D3D12_BARRIER_LAYOUT_COMMON,
+                        None,
+                        None::<&ID3D12ProtectedResourceSession>,
+                        Some(&castable),
+                        &raw mut out,
+                    )
+                };
+                if let (Ok(()), Some(res)) = (&r, &out) {
+                    let flag = 1u8;
+                    let guid = vcs_desc::d3d12::CASTABLE;
+                    // SAFETY: one byte of private data on a resource of ours.
+                    let _ = unsafe { res.SetPrivateData(&raw const guid, 1, Some((&raw const flag).cast())) };
+                }
+                r
+            }
+            // SAFETY: plain resource creation.
+            None => unsafe {
+                device.CreateCommittedResource(
+                    &raw const props,
+                    D3D12_HEAP_FLAG_NONE,
+                    &raw const desc,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &raw mut out,
+                )
+            },
         };
         match (made, out) {
             (Ok(()), Some(r)) => {
@@ -1446,8 +1523,9 @@ fn transition(
     }
 }
 
-const fn lost(hr: i32) -> bool {
-    hr == DXGI_ERROR_DEVICE_REMOVED.0 || hr == DXGI_ERROR_DEVICE_RESET.0
+fn lost(hr: i32) -> bool {
+    crate::removed::check("Present", hr);
+    crate::removed::lost(hr)
 }
 
 impl Presenter<D3d12Host> for SwapChain {
@@ -1603,8 +1681,10 @@ impl vcs_res::seam::Submission for ResSubmission {
 /// A device on the default adapter, or WARP; with the debug layer when `debug` (if the
 /// system has it).
 pub fn create_device(warp: bool, debug: bool) -> Result<ID3D12Device, HostError> {
+    // Before the device: removal data is kept only for devices made after this.
+    crate::removed::enable_dred();
     // SAFETY: plain object creation.
-    unsafe {
+    let device = unsafe {
         if debug {
             let mut d: Option<ID3D12Debug> = None;
             if D3D12GetDebugInterface(&raw mut d).is_ok()
@@ -1625,8 +1705,10 @@ pub fn create_device(warp: bool, debug: bool) -> Result<ID3D12Device, HostError>
             D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &raw mut device)
         }
         .map_err(failed("D3D12CreateDevice"))?;
-        device.ok_or(HostError::Failed("D3D12CreateDevice", 0))
-    }
+        device.ok_or(HostError::Failed("D3D12CreateDevice", 0))?
+    };
+    crate::removed::watch(&device);
+    Ok(device)
 }
 
 #[cfg(test)]

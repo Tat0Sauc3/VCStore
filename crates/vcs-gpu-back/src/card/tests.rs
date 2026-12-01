@@ -118,6 +118,8 @@ pub(crate) struct Rig {
     pub card: Arc<CardShared>,
     bridge: Bridge,
     pub q: HostQueueId,
+    /// The view `title_write` and `title_read` go through.
+    at: u64,
 }
 
 fn sec(a: u64, b: u64) -> PhysSpan {
@@ -128,29 +130,35 @@ impl Rig {
     /// "Always copy" over the device's card, with one section shown at [`AT`] and
     /// [`ALIAS`].
     pub fn new(device: ID3D12Device) -> Self {
+        Self::over(device, WINDOW, &[AT, ALIAS])
+    }
+
+    /// As [`new`](Self::new), over `window`, the section shown at `views` (the first is
+    /// the one [`title_write`](Self::title_write) writes through).
+    pub fn over(device: ID3D12Device, window: Span, views: &[u64]) -> Self {
         let host = Arc::new(D3d12Host::new(&device, false).expect("host"));
-        let card = CardShared::new(&device, WINDOW).expect("card");
+        let card = CardShared::new(&device, window).expect("card");
         host.set_card_space(Box::new(Arc::clone(&card)));
         let (tap, taken) = Tap::new(D3d12Card(Arc::clone(&card)), false);
         let mut mem = AlwaysCopy::new(FakeTitle::default(), tap);
         mem.section_created(SEC, SEC_BYTES).unwrap();
-        for at in [AT, ALIAS] {
+        for &at in views {
             mem.reserve(Span::new(at, at + SEC_BYTES)).unwrap();
             mem.map_view(Span::new(at, at + SEC_BYTES), SEC, 0, Protection::READ_WRITE).unwrap();
         }
         let q = host.create_queue(HostKind::Direct, HostPriority::Normal).expect("queue");
-        Self { device, host, card, bridge: MemOver::new(mem, taken), q }
+        Self { device, host, card, bridge: MemOver::new(mem, taken), q, at: views[0] }
     }
 
     /// The title's bytes at section offset `off`.
     pub fn title_write(&self, off: u64, bytes: &[u8]) {
         let p = sec(off, off + bytes.len() as u64);
-        self.bridge.mem().title_mut().write(AT + off, p, bytes).unwrap();
+        self.bridge.mem().title_mut().write(self.at + off, p, bytes).unwrap();
     }
 
     pub fn title_read(&self, off: u64, n: usize) -> Vec<u8> {
         let mut out = vec![0; n];
-        self.bridge.mem().title_mut().read(AT + off, sec(off, off + n as u64), &mut out).unwrap();
+        self.bridge.mem().title_mut().read(self.at + off, sec(off, off + n as u64), &mut out).unwrap();
         out
     }
 
@@ -352,6 +360,183 @@ fn device_a_descriptor_table_naming_title_memory_is_read_by_a_dispatch() {
     // SAFETY: a buffer of ours.
     let out_gpu = unsafe { out.GetGPUVirtualAddress() };
     let used = MemUse { reads: vec![Span::new(AT + 0x200, AT + 0x200 + 1024)], ..MemUse::default() };
+    rig.segment(
+        1,
+        &used,
+        &[],
+        // SAFETY: an open list, opened with the host view heap bound.
+        |rec| unsafe {
+            rec.list.SetComputeRootSignature(&k.root);
+            rec.list.SetPipelineState(&k.pso);
+            rec.list.SetComputeRoot32BitConstants(0, 2, [0u32, 256].as_ptr().cast(), 0);
+            rec.list.SetComputeRootDescriptorTable(1, table);
+            rec.list.SetComputeRootUnorderedAccessView(2, out_gpu);
+            rec.list.Dispatch(4, 1, 1);
+        },
+        || {},
+    );
+    let got = dwords(&rig.copy_out(&out, 0, 1024));
+    let want: Vec<u32> = dwords(&src).iter().map(|v| v + 1).collect();
+    assert_eq!(got, want);
+    assert!(rig.errors().is_empty(), "{:#?}", rig.errors());
+}
+
+/// The run's whole window ([1 GiB, 256 GiB)), as `vcstore` makes it.
+const RUN_WINDOW: Span = Span::new(1 << 30, 256 << 30);
+
+/// A view heap's slots past NVIDIA's limit (a synthetic size).
+const PAST_THE_LIMIT: u32 = vcs_desc::d3d12::PORTABLE_VIEWS + (1 << 18);
+
+/// Fails with the device's removal report if it was removed.
+fn assert_alive(device: &ID3D12Device, after: &str) {
+    // SAFETY: a device of ours.
+    let alive = unsafe { device.GetDeviceRemovedReason() }.is_ok();
+    assert!(alive, "the device was removed after {after}:\n{}", crate::removed::report(device));
+}
+
+/// Past the view limit, a refusal and not a removed device: the view limit's probe, and a
+/// shader-visible view heap past NVIDIA's 1,000,000 views. Whether the card makes the
+/// heap is printed; the device must outlive both.
+#[test]
+fn device_outlives_the_probe_and_a_view_heap_past_the_limit() {
+    let Some(device) = device() else { return };
+    let max = vcs_desc::d3d12::max_shader_visible_views(&device);
+    let limit = vcs_desc::d3d12::probe_view_limit(&device);
+    assert_alive(&device, "the probe");
+    let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        NumDescriptors: PAST_THE_LIMIT,
+        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+        NodeMask: 0,
+    };
+    // SAFETY: plain heap creation.
+    let made = unsafe { device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&raw const desc) };
+    eprintln!("reported limit {max:?}, probed {limit:?}, a heap of {PAST_THE_LIMIT}: {:?}", made.as_ref().map(|_| ()));
+    assert_alive(&device, "a view heap past the limit");
+}
+
+/// Title memory anywhere in the run's 255 GiB window reaches the card and comes back:
+/// pages shown only at one address (so uploads and copies out go to that address's tiles)
+/// low in the window, between 2 and 4 GiB, past 4 GiB and at its very end, uploaded, read
+/// by a dispatch through a root view and copied out. Copies at a window-buffer offset
+/// past 4 GiB lost their bytes without an error.
+#[test]
+fn device_maps_uploads_and_copies_across_the_run_window() {
+    let Some(device) = device() else { return };
+    for (n, at) in [AT, RUN_WINDOW.start + (2560 << 20), RUN_WINDOW.start + (5 << 30), RUN_WINDOW.end - 0x40_0000].into_iter().enumerate() {
+        let rig = Rig::over(device.clone(), RUN_WINDOW, &[at]);
+        let k = kernel(&rig.device, KERNEL);
+        let src = words(0x70b + n as u32, 256);
+        rig.title_write(0x100, &src);
+        let out = buffer(&rig.device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT).expect("out");
+        // SAFETY: a buffer of ours.
+        let out_gpu = unsafe { out.GetGPUVirtualAddress() };
+        let read_at = rig.card.gpu_address(at + 0x100).expect("in the window");
+        let used = MemUse { reads: vec![Span::new(at + 0x100, at + 0x100 + 1024)], ..MemUse::default() };
+        rig.segment(1, &used, &[], |rec| dispatch(rec, &k, 0, 256, read_at, out_gpu), || {});
+        assert_alive(&rig.device, "mapping, uploading and reading tiles");
+        let got = dwords(&rig.copy_out(&out, 0, 1024));
+        let want: Vec<u32> = dwords(&src).iter().map(|v| v + 1).collect();
+        assert_eq!(got, want, "title memory at {:#x} into the window", at - RUN_WINDOW.start);
+        let mut back = vec![0; 1024];
+        CardMemory::read_now(&mut D3d12Card(Arc::clone(&rig.card)), sec(0x100, 0x100 + 1024), &mut back).expect("read now");
+        assert_eq!(back, src, "copied out from {:#x} into the window", at - RUN_WINDOW.start);
+        assert!(rig.errors().is_empty(), "{:#?}", rig.errors());
+    }
+}
+
+/// A view heap past the limit, as a title may make: `desc` over the probed limit takes
+/// it, its views naming title memory low and high in the run's window (tens of GiB past
+/// its start) and past the direct region; the direct region is placed and a list runs
+/// with the host view heap bound. Views of the window buffer past 4 GiB from its start
+/// removed the device (the debug layer's checks of a buffer view are in 32 bits).
+#[test]
+fn device_outlives_the_first_check_of_a_title_heap_past_the_limit() {
+    use vcs_desc::d3d12::{D3d12Host as DescHost, ViewMaker};
+    use vcs_desc::{BufferView, DescHeap, Layout, Sel, TitleHeap};
+    let Some(device) = device() else { return };
+    let rig = Rig::over(device, RUN_WINDOW, &[AT]);
+    let limit = vcs_desc::d3d12::probe_view_limit(&rig.device);
+    let layout = Layout::new(limit.views, Layout::DIRECT_DEFAULT).expect("layout");
+    let resolve = CardResolve { card: Arc::clone(&rig.card), textures: None };
+    let mut dhost = DescHost::new(&rig.device, layout.views(), 1 << 18, ViewMaker { resolve }).expect("heaps");
+    let mut heap = DescHeap::new(layout, &mut dhost);
+    let (base, slots) = (RUN_WINDOW.start + (2 << 30), PAST_THE_LIMIT);
+    let mut title = vcs_desc::FakeTitle::new();
+    title.map(base..base + u64::from(slots) * 32);
+    let view = |address| BufferView {
+        address,
+        stride: 0,
+        records: 1 << 20,
+        swizzle: Sel::XYZW,
+        format: 0,
+        index_stride: 0,
+        add_tid: false,
+        swizzle_enable: 0,
+        oob_select: 3,
+    };
+    let last_direct = u64::from(layout.direct()) - 1;
+    let high = RUN_WINDOW.start + (40 << 30);
+    let top = RUN_WINDOW.end - (4 << 20);
+    for (slot, address) in [(0, AT), (1, high), (last_direct, top), (u64::from(limit.views), AT), (u64::from(slots) - 1, high)] {
+        title.write_words(base + slot * 32, &view(address).encode());
+    }
+    let id = heap.register(TitleHeap { base, slots });
+    heap.set_direct(Some(id));
+    heap.check_at_submission(&mut title, &mut dhost);
+    assert_alive(&rig.device, "the first check");
+    assert_eq!(heap.counters().direct_views, 3, "{:?}", heap.counters());
+    assert_eq!(heap.counters().no_view, 0, "{:?}", heap.counters());
+    assert_eq!(heap.counters().beyond_direct, 2, "{:?}", heap.counters());
+    rig.host.set_view_heap(Some(dhost.heap().clone()));
+    rig.segment(1, &MemUse::default(), &[], |_| {}, || {});
+    assert_alive(&rig.device, "a list with the host view heap bound");
+    assert!(rig.errors().is_empty(), "{:#?}", rig.errors());
+}
+
+/// A descriptor naming title memory tens of GiB into the window is read by a dispatch
+/// through its table: its view is made in the view buffer over that part of the window,
+/// whose tiles show the same pages as the window buffer's.
+#[test]
+fn device_a_descriptor_table_naming_title_memory_high_in_the_window_is_read() {
+    use vcs_desc::d3d12::{D3d12Host as DescHost, ViewMaker};
+    use vcs_desc::{BufferView, DescHeap, Layout, Sel, TitleHeap};
+    let Some(device) = device() else { return };
+    let high = RUN_WINDOW.start + (40 << 30) + 0x40_0000;
+    let rig = Rig::over(device, RUN_WINDOW, &[high]);
+    let k = kernel(&rig.device, &KERNEL.replace("SRV(t0)", "DescriptorTable(SRV(t0))"));
+    let src = words(0x41d, 256);
+    rig.title_write(0x200, &src);
+    let resolve = CardResolve { card: Arc::clone(&rig.card), textures: None };
+    let mut dhost = DescHost::new(&rig.device, 4096, 256, ViewMaker { resolve }).expect("heaps");
+    let mut heap = DescHeap::new(Layout::new(4096, 1024).expect("layout"), &mut dhost);
+    let base = 0x4000_0000;
+    let mut written = vcs_desc::FakeTitle::new();
+    written.map(base..base + 64 * 32);
+    let view = BufferView {
+        address: high + 0x200,
+        stride: 0,
+        records: 1024,
+        swizzle: Sel::XYZW,
+        format: 0,
+        index_stride: 0,
+        add_tid: false,
+        swizzle_enable: 0,
+        oob_select: 3,
+    };
+    written.write_words(base + 5 * 32, &view.encode());
+    let id = heap.register(TitleHeap { base, slots: 64 });
+    heap.set_direct(Some(id));
+    heap.check_at_submission(&mut written, &mut dhost);
+    assert_alive(&rig.device, "the check");
+    assert_eq!(heap.counters().direct_views, 1, "{:?}", heap.counters());
+    assert_eq!(rig.card.view_buffers(), 1);
+    rig.host.set_view_heap(Some(dhost.heap().clone()));
+    let table = dhost.gpu(5);
+    let out = buffer(&rig.device, 1 << 16, D3D12_HEAP_TYPE_DEFAULT).expect("out");
+    // SAFETY: a buffer of ours.
+    let out_gpu = unsafe { out.GetGPUVirtualAddress() };
+    let used = MemUse { reads: vec![Span::new(high + 0x200, high + 0x200 + 1024)], ..MemUse::default() };
     rig.segment(
         1,
         &used,
