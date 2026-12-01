@@ -6,8 +6,7 @@ memory in step between the CPU and a PC graphics card.
 
 **Status:** milestone A in progress: the parts exist and are tested on
 their own, and `vcstore run` wires them together; no title has run on them
-yet. Design:
-`docs/plans/2026-11-30-vcstore-design.md` and `-design-2.md`.
+yet.
 
 ## How it works
 

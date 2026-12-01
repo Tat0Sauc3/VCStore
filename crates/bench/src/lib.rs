@@ -1,5 +1,5 @@
-//! Measurements of `VCStore`: probe #2 of the design
-//! (`docs/plans/2026-11-30-vcstore-design.md`), `bench probe-inplace`; and the replay of a
+//! Measurements of `VCStore`: probe #2 (hot constants on the card),
+//! `bench probe-inplace`; and the replay of a
 //! recorded run through `vcs-mem`, `bench replay-trace` (CPU only).
 //!
 //! Runs write their output under `%LOCALAPPDATA%\vcstore\runs`, never into

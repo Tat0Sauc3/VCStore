@@ -1,6 +1,7 @@
 # Working on VCStore
 
-Read `docs/plans/2026-11-30-vcstore-design.md` first.
+The design documents and plans are internal and kept outside this repository;
+never add plans or design notes here. README.md says where each part stands.
 
 ## Rules
 
