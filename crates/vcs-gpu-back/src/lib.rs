@@ -48,15 +48,16 @@ pub mod mem_bridge;
 pub mod pacing;
 pub mod present;
 pub mod record;
+pub mod resources;
 pub mod ring;
 pub mod timeline;
 
 pub use backend::{Backend, BackendConfig, BackendCounters};
 pub use barrier::{BarrierModel, HostBarrier};
 pub use host::{Host, HostError, HostFenceId, HostKind, HostPriority, HostQueueId, ResKind};
-pub use labels::{InPlace, TitleValues};
 pub use lander::Lander;
 pub use mem_bridge::{MemBridge, MemOver, MemUse, Tap};
 pub use pacing::{BadPeriod, FrameClockHandle, Frames, Pacer, PresentRefusal};
 pub use present::{PresentOutcome, Presenter};
 pub use record::{Encoder, Recorded, Recorder};
+pub use resources::{TitleResourceDesc, TitleResources};
