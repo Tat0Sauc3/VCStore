@@ -9,8 +9,8 @@
 use vcs_mem::classed::{Config, FakeClassMem, Phase};
 use vcs_mem::trace::{Event, Record, TraceReader, TraceWriter};
 use vcs_mem::{
-    Attrs, Backing, Checks, Class, FakeAlwaysCopy, Fence, GpuAccess, PAGE_64K, PhysSpan,
-    Protection, ReplayReport, Span, Submission, UseHint, replay_with,
+    Attrs, Backing, Checks, Class, FakeAlwaysCopy, Fence, GpuAccess, Mem, MemError, PAGE_64K,
+    PhysSpan, Protection, ReplayReport, Span, Submission, UseHint, replay_with,
 };
 
 const P: u64 = PAGE_64K;
@@ -96,6 +96,46 @@ fn run(script: &Script, cfg: Config, watch: bool) -> (ReplayReport, FakeClassMem
 }
 
 const QUIET: Config = Config::quiet(4);
+
+#[test]
+fn freeing_an_unrepresentable_physical_page_returns_an_error_in_both_models() {
+    let page = u64::MAX;
+    let valid_page = 12;
+    let at = 0x1000_0000;
+    let mapping = s(at, at + P);
+
+    let mut always = FakeAlwaysCopy::fake();
+    always.reserve(mapping).unwrap();
+    always
+        .map_pages(at, &[valid_page], Protection::READ_WRITE)
+        .unwrap();
+    always.unmap(mapping).unwrap();
+    assert_eq!(
+        always.pages_freed(&[valid_page, page]),
+        Err(MemError::BadPage(page))
+    );
+    assert_eq!(
+        always.book().counters().get(Class::S).bytes,
+        P,
+        "the valid page is not freed when a later page number is invalid"
+    );
+
+    let mut classed = FakeClassMem::fake(Config::default());
+    classed.reserve(mapping).unwrap();
+    classed
+        .map_pages(at, &[valid_page], Protection::READ_WRITE)
+        .unwrap();
+    classed.unmap(mapping).unwrap();
+    assert_eq!(
+        classed.pages_freed(&[valid_page, page]),
+        Err(MemError::BadPage(page))
+    );
+    assert_eq!(
+        classed.counters().get(Class::S).bytes,
+        P,
+        "the valid page is not freed when a later page number is invalid"
+    );
+}
 
 /// Four pool pages shown at three addresses (two writable, one read-only), described as
 /// a texture.
