@@ -445,7 +445,15 @@ extern "system" fn present(this: This, count: u32, planes: *const PlaneParams, p
     // SAFETY: the title passes its parameters or null.
     let flags = PresentFlags(unsafe { params.as_ref() }.map_or(0, |p| p.flags));
     if let Err(refusal) = crate::frame::admit_present(&out, flags) {
-        tracing::debug!(?refusal, "present refused by the pacer");
+        // "Still drawing" is an answer a "do not wait" present expects; any other refusal
+        // means the title's frame is not shown: said once, then at debug.
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let still = matches!(refusal, vcs_gpu_back::pacing::PresentRefusal::StillDrawing);
+        if !still && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::warn!(?refusal, "present refused by the pacer: the frame is not shown (first of them)");
+        } else {
+            tracing::debug!(?refusal, "present refused by the pacer");
+        }
         return if matches!(refusal, vcs_gpu_back::pacing::PresentRefusal::StillDrawing) { STILL_DRAWING } else { E_INVALIDARG };
     }
     front().call(Call::Present {

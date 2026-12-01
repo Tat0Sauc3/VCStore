@@ -94,7 +94,7 @@ pub enum PresentRefusal {
     Planes(usize),
     /// "Do not wait" and a plane's resource is on screen or queued: "still drawing".
     StillDrawing,
-    /// A token never given (or the null token).
+    /// A token never given. (The null token is a present outside the token order.)
     UnknownToken(u64),
     /// A token older than one already presented: frames are presented in token order.
     OutOfOrder { token: u64, last: u64 },
@@ -168,7 +168,13 @@ impl Pacer {
         }
         let mut newest = self.shown_token;
         for &(_, token) in planes {
-            if token == 0 || token > self.issued {
+            // The null token: a present the title makes outside the frame pipeline (it
+            // presents so while it starts, before it waits for a frame event), made in
+            // the order it comes, neither moving the token order nor counting a drop.
+            if token == 0 {
+                continue;
+            }
+            if token > self.issued {
                 return Err(PresentRefusal::UnknownToken(token));
             }
             if token < self.shown_token {
@@ -422,6 +428,37 @@ mod tests {
         assert_eq!(p.must_wait(), Some((f, 1)));
     }
 
+    /// A title presents with the null token while it starts (no frame-event token yet):
+    /// the present is made, outside the token order, as the console makes it.
+    #[test]
+    fn a_present_without_a_frame_token_is_made() {
+        let f = HostFenceId(0);
+        let (a, b) = (Subresource::new(1, 0), Subresource::new(2, 0));
+        let none = PresentFlags::NONE;
+        let mut p = Pacer::new(1);
+        p.admit(&[(a, 0)], none).unwrap();
+        p.admit(&[(a, 0)], none).unwrap();
+        assert_eq!(p.dropped(), 0, "no token, no frame dropped");
+        // Tokens given later keep their order; a null-token present between them neither
+        // moves it nor counts a drop.
+        let t1 = p.new_token();
+        let t2 = p.new_token();
+        p.admit(&[(a, t1)], none).unwrap();
+        p.admit(&[(a, 0)], none).unwrap();
+        p.admit(&[(b, t2)], none).unwrap();
+        assert_eq!(p.dropped(), 0);
+        assert_eq!(
+            p.admit(&[(a, t1)], none),
+            Err(PresentRefusal::OutOfOrder { token: t1, last: t2 })
+        );
+        // "Do not wait" still answers "still drawing" for a resource being shown.
+        p.presented(1, (f, 1), &SHOWN, vec![a]);
+        assert_eq!(
+            p.admit(&[(a, 0)], PresentFlags::DO_NOT_WAIT),
+            Err(PresentRefusal::StillDrawing)
+        );
+    }
+
     #[test]
     fn presents_follow_token_order_and_do_not_wait_says_still_drawing() {
         let f = HostFenceId(0);
@@ -432,10 +469,6 @@ mod tests {
         assert!(t1 != 0 && t2 > t1);
         let none = PresentFlags::NONE;
         let dnw = PresentFlags::DO_NOT_WAIT;
-        assert_eq!(
-            p.admit(&[(a, 0)], none),
-            Err(PresentRefusal::UnknownToken(0))
-        );
         assert_eq!(
             p.admit(&[(a, 9)], none),
             Err(PresentRefusal::UnknownToken(9))
