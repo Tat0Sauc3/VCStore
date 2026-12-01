@@ -1236,13 +1236,37 @@ pub fn wait_for_previous() {
 }
 
 fn end() {
+    before_end();
+    // SAFETY: ends this process, as the console ends a suspended title.
+    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+}
+
+/// How long the end of a suspended title waits for the run's summaries.
+const EXIT_SUMMARIES_WAIT: Duration = Duration::from_secs(2);
+
+/// What is done before the process ends a suspended title.
+fn before_end() {
     // A pad left rumbling would run on until it is switched off.
     crate::modules::gameinput::stop_rumble();
     // Compiled host pipelines kept for the next run.
     #[cfg(windows)]
     crate::seam::gpu::side().save_pipeline_cache();
-    // SAFETY: ends this process, as the console ends a suspended title.
-    unsafe { TerminateProcess(GetCurrentProcess(), 0) };
+    // The run's summaries (`kernel::at_exit`: unanswered calls, counters), as when the
+    // title exits: a closed window ended the process without them. On a thread of their
+    // own, waited for at most `EXIT_SUMMARIES_WAIT`, so a summary that cannot finish
+    // (a lock a stopped title thread holds) never keeps the process alive.
+    let (done, finished) = std::sync::mpsc::channel();
+    let summaries = std::thread::spawn(move || {
+        crate::modules::kernel::exiting();
+        let _ = done.send(());
+    });
+    if finished.recv_timeout(EXIT_SUMMARIES_WAIT).is_err() {
+        tracing::warn!(
+            "the run's summaries did not finish in {EXIT_SUMMARIES_WAIT:?}; ending without them"
+        );
+    } else {
+        let _ = summaries.join();
+    }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -1273,6 +1297,17 @@ fn keys_or_mouse(message: u32) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ending_a_suspended_title_runs_the_exit_summaries() {
+        use crate::modules::kernel::EXITING_CALLS;
+        let before = EXITING_CALLS.load(Ordering::SeqCst);
+        before_end();
+        assert!(
+            EXITING_CALLS.load(Ordering::SeqCst) > before,
+            "closing the window must log what at_exit gathered (unanswered calls, counters)"
+        );
+    }
 
     #[test]
     fn mouse_reference_handles_focus_reset_and_warp() {

@@ -373,8 +373,16 @@ pub fn at_exit(f: fn()) {
     AT_EXIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(f);
 }
 
+/// How many times [`exiting`] was called (tests: whether a way out of the process
+/// called it).
+#[cfg(test)]
+pub(crate) static EXITING_CALLS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 /// Runs what [`at_exit`] gathered, the first time only.
 pub fn exiting() {
+    #[cfg(test)]
+    EXITING_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     static ONCE: std::sync::Once = std::sync::Once::new();
     ONCE.call_once(|| {
         let all = std::mem::take(&mut *AT_EXIT.lock().unwrap_or_else(std::sync::PoisonError::into_inner));
