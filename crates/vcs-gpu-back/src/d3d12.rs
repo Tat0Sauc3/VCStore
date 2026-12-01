@@ -150,6 +150,8 @@ struct Retired {
     alloc: ID3D12CommandAllocator,
     fence: ID3D12Fence,
     value: u64,
+    /// Upload buffers of its own the list copies from, kept until its fence passes.
+    keep: Vec<ID3D12Resource>,
 }
 
 /// An open list.
@@ -166,6 +168,8 @@ pub struct D3d12Rec {
     stamp: Option<u32>,
     /// Submissions whose writes this list copies out.
     card_seqs: Vec<u64>,
+    /// Upload buffers of its own, for stagings the upload ring cannot take.
+    keep: Vec<ID3D12Resource>,
 }
 
 /// A closed list.
@@ -175,6 +179,7 @@ pub struct D3d12List {
     pub kind: HostKind,
     regions: Vec<u64>,
     card_seqs: Vec<u64>,
+    keep: Vec<ID3D12Resource>,
 }
 
 // SAFETY: a list is recorded by one thread at a time (it moves between threads, it is
@@ -236,6 +241,58 @@ pub fn enhanced_barriers(device: &ID3D12Device) -> bool {
 }
 
 impl D3d12Host {
+    /// Pieces of a staging the upload ring cannot take (larger than it, or the ring full
+    /// of this list's own pieces): through an upload buffer of their own, which the list
+    /// keeps until its fence passes. A title's first submissions stage hundreds of MB
+    /// ("always copy" gathers a submission's uploads into one staging); refused, none of
+    /// it reached the card.
+    fn upload_apart(
+        &self,
+        rec: &mut D3d12Rec,
+        card: &dyn CardSpace,
+        pieces: &[(PhysSpan, &[u8])],
+    ) -> Result<(), HostError> {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        let total: u64 = pieces
+            .iter()
+            .map(|(_, b)| (b.len() as u64).next_multiple_of(16))
+            .sum();
+        let apart = buffer(&self.device, total, D3D12_HEAP_TYPE_UPLOAD)?;
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: an upload buffer of ours, mapped whole for writing.
+        unsafe { apart.Map(0, None, Some(&raw mut mapped)) }
+            .map_err(failed("ID3D12Resource::Map(upload apart)"))?;
+        let mut at = 0u64;
+        for &(to, bytes) in pieces {
+            let (dst, offset) = card.locate(to).ok_or(HostError::Unsupported(
+                "a staged range the card space does not hold",
+            ))?;
+            // SAFETY: `at + bytes.len()` is within `total` bytes of the mapping; the list
+            // copies from the buffer, which it keeps until its fence passes.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    bytes.as_ptr(),
+                    mapped.cast::<u8>().add(at as usize),
+                    bytes.len(),
+                );
+                rec.list
+                    .CopyBufferRegion(&dst, offset, &apart, at, bytes.len() as u64);
+            }
+            at += (bytes.len() as u64).next_multiple_of(16);
+        }
+        // SAFETY: mapped above.
+        unsafe { apart.Unmap(0, None) };
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            tracing::info!(
+                bytes = total,
+                ring = UPLOAD_RING,
+                "a staging past the upload ring goes through a buffer of its own (first of them)"
+            );
+        }
+        rec.keep.push(apart);
+        Ok(())
+    }
+
     /// A host on `device`. `force_legacy` takes legacy barriers even where enhanced ones
     /// exist (to test the fallback on a card that has both).
     pub fn new(device: &ID3D12Device, force_legacy: bool) -> Result<Self, HostError> {
@@ -736,6 +793,14 @@ impl Host for D3d12Host {
             let at = pool
                 .iter()
                 .position(|r| unsafe { r.fence.GetCompletedValue() } >= r.value);
+            // Upload buffers of lists the card has finished go now (they can be large),
+            // not when their list is next reused.
+            for r in pool.iter_mut().filter(|r| !r.keep.is_empty()) {
+                // SAFETY: reading a fence of ours.
+                if unsafe { r.fence.GetCompletedValue() } >= r.value {
+                    r.keep.clear();
+                }
+            }
             at.map(|i| pool.swap_remove(i))
         };
         let (list, alloc) = match reused {
@@ -782,6 +847,7 @@ impl Host for D3d12Host {
             regions: Vec::new(),
             stamp,
             card_seqs: Vec::new(),
+            keep: Vec::new(),
         })
     }
 
@@ -804,14 +870,18 @@ impl Host for D3d12Host {
         if let Some(up) = guard.as_mut() {
             up.ring.free(|f| self.completed(f));
         }
-        for (to, bytes) in staging.slices().flat_map(|(to, bytes)| pieces(&**card, to, bytes)) {
+        let all: Vec<(PhysSpan, &[u8])> = staging
+            .slices()
+            .flat_map(|(to, bytes)| pieces(&**card, to, bytes))
+            .collect();
+        for (i, &(to, bytes)) in all.iter().enumerate() {
             let (dst, offset) = card.locate(to).ok_or(HostError::Unsupported(
                 "a staged range the card space does not hold",
             ))?;
             let up = guard.as_mut().expect("made above");
             let region = loop {
                 match up.ring.alloc(bytes.len() as u64, 16) {
-                    Ok(r) => break r,
+                    Ok(r) => break Some(r),
                     Err(RingFull::WaitFor(f, v)) => {
                         // The oldest copies are still being read: wait for them (a stall
                         // of the submitting thread; the ring is sized so it is rare).
@@ -819,12 +889,13 @@ impl Host for D3d12Host {
                         wait_fence(&fence, v, Duration::from_secs(5))?;
                         up.ring.free(|f| self.completed(f));
                     }
-                    Err(RingFull::Untagged | RingFull::TooLarge) => {
-                        return Err(HostError::Unsupported(
-                            "a staging larger than the upload ring",
-                        ));
-                    }
+                    // A piece larger than the ring, or the ring full of this list's own
+                    // pieces (not waitable before it runs).
+                    Err(RingFull::Untagged | RingFull::TooLarge) => break None,
                 }
+            };
+            let Some(region) = region else {
+                return self.upload_apart(rec, &**card, &all[i..]);
             };
             // SAFETY: the region is ours until its fence passes; the mapping is the
             // ring's buffer, `UPLOAD_RING` bytes long.
@@ -880,6 +951,7 @@ impl Host for D3d12Host {
             kind: rec.kind,
             regions: rec.regions,
             card_seqs: rec.card_seqs,
+            keep: rec.keep,
         })
     }
 
@@ -923,6 +995,7 @@ impl Host for D3d12Host {
                 alloc: l.alloc,
                 fence: q.fence.clone(),
                 value,
+                keep: l.keep,
             });
         }
         Ok(value)
@@ -1652,6 +1725,7 @@ impl vcs_res::seam::Submission for ResSubmission {
                 kind: HostKind::Direct,
                 regions: Vec::new(),
                 card_seqs: Vec::new(),
+                keep: Vec::new(),
             }
         });
         let ticket = self.inbox.push(closed.collect::<Vec<_>>());

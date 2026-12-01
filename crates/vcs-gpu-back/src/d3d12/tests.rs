@@ -320,6 +320,55 @@ fn device_uploads_a_staging_into_the_card_space() {
     assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
 }
 
+/// A staging larger than the upload ring (a title's first submissions bring hundreds of
+/// MB): every byte still reaches the card, a piece larger than the ring too.
+#[test]
+fn device_uploads_a_staging_larger_than_the_ring() {
+    const MIB: u64 = 1 << 20;
+    let Some(device) = device() else { return };
+    let host = D3d12Host::new(&device, false).expect("host");
+    // Two pieces that fill the ring together, then one larger than the ring alone.
+    let lens = [40 * MIB, 40 * MIB, super::UPLOAD_RING + 6 * MIB];
+    let total: u64 = lens.iter().sum();
+    let card = super::buffer(&device, total, D3D12_HEAP_TYPE_DEFAULT).expect("card");
+    let back = super::buffer(&device, total, D3D12_HEAP_TYPE_READBACK).expect("readback");
+    host.set_card_space(Box::new(OneBuffer(card.clone())));
+    let q = host
+        .create_queue(HostKind::Direct, crate::HostPriority::Normal)
+        .expect("queue");
+    let bytes: Vec<u8> = (0..total).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    let mut st = Staging::new(vcs_mem::Fence(1));
+    let mut at = 0;
+    for len in lens {
+        st.push(
+            PhysSpan::new(Backing::Section(1), Span::new(at, at + len)),
+            &bytes[at as usize..(at + len) as usize],
+        );
+        at += len;
+    }
+    let st = Arc::new(st);
+    let mut rec = host.open(HostKind::Direct).expect("open");
+    host.upload(&mut rec, &st).expect("an upload past the ring");
+    let list = host.close(rec).expect("close");
+    host.execute(q, vec![list]).expect("execute");
+    let rec = host.open(HostKind::Direct).expect("open");
+    // SAFETY: buffers of ours.
+    unsafe { rec.list.CopyBufferRegion(&back, 0, &card, 0, total) };
+    let list = host.close(rec).expect("close");
+    let v = host.execute(q, vec![list]).expect("execute");
+    assert!(
+        host.wait_cpu(&[(host.queue_fence(q), v)], Duration::from_secs(20))
+            .unwrap()
+    );
+    let mut p = std::ptr::null_mut();
+    // SAFETY: a readback buffer of ours, after its copy finished.
+    unsafe { back.Map(0, None, Some(&raw mut p)) }.expect("map");
+    // SAFETY: `total` bytes of the mapped readback buffer.
+    let got = unsafe { std::slice::from_raw_parts(p.cast::<u8>(), total as usize) };
+    assert!(got == &bytes[..], "the card holds what was staged");
+    assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
+}
+
 #[test]
 fn device_presents_on_a_window() {
     use windows::Win32::UI::WindowsAndMessaging::{
