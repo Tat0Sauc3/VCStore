@@ -119,7 +119,8 @@ struct FeatureLevels {
 }
 
 /// `CheckFeatureSupport(feature, data, size)`: options, architecture, feature levels,
-/// format support (every use, for now), multisampling (1, 2, 4, 8 samples); other
+/// format support (every use, for now), multisampling (1, 2, 4, 8 samples), shader
+/// cache (none); other
 /// queries are refused and the first of each logged.
 extern "system" fn check_feature_support(_: This, feature: u32, data: *mut c_void, size: u32) -> HRESULT {
     let words = |n: usize| -> Option<&mut [u32]> {
@@ -162,6 +163,15 @@ extern "system" fn check_feature_support(_: This, feature: u32, data: *mut c_voi
         4 => match words(4) {
             Some(w) => {
                 w[3] = u32::from(matches!(w[1], 1 | 2 | 4 | 8));
+                S_OK
+            }
+            None => E_INVALIDARG,
+        },
+        // Shader cache: no pipeline library (`CreatePipelineLibrary` is
+        // unsupported), no cache of the title's own.
+        19 => match words(1) {
+            Some(w) => {
+                w[0] = 0;
                 S_OK
             }
             None => E_INVALIDARG,
@@ -226,11 +236,6 @@ pub extern "system" fn custom_heap_properties(out: *mut HeapProperties, _: This,
     out
 }
 
-/// `DeserializeGraphicsPipelineStateX`: the resource side's refusal.
-extern "system" fn deserialize_graphics(_: This, desc: *const u8, iid: *const Iid, out: *mut This) -> HRESULT {
-    vcs_res::seam::ConsoleDevice::unknown_pipeline(&ConsoleDevice, 0x1c8, desc, iid, out)
-}
-
 type CreateSignature = extern "system" fn(This, *const u8, This, *const Iid, *mut This) -> HRESULT;
 
 /// `CreateCommandSignature(desc, root, iid, out)`: the resource side makes it; the
@@ -260,7 +265,7 @@ fn table() -> &'static Table<160> {
         for (offset, method) in vcs_res::device_methods() {
             f[offset / 8] = method;
         }
-        let ours: [(usize, *const ()); 46] = [
+        let ours: [(usize, *const ()); 45] = [
             (0x00, query_interface as *const ()),
             (0x10, device_release as *const ()),
             (0x38, node_count as *const ()),
@@ -288,7 +293,6 @@ fn table() -> &'static Table<160> {
             (0x138, query::create as *const ()),
             (0x148, create_signature as *const ()),
             (0x180, queue::create_x as *const ()),
-            (0x1c8, deserialize_graphics as *const ()),
             (0x170, heap::create_srv_x as *const ()),
             (0x178, heap::create_uav_x as *const ()),
             (0x1e8, heap::create_sampler_x as *const ()),
@@ -431,6 +435,20 @@ impl GpuSide for DeviceLayer {
         vcs_res::root::create_blob(size, out)
     }
 
+    /// Translated shaders in `dir`, the host pipeline library and the list of
+    /// pipelines to start early beside it (`pipelines`).
+    fn use_shader_cache(&self, dir: std::path::PathBuf) {
+        vcs_res::pipeline::known::use_library(dir);
+    }
+
+    fn precompile(&self, container: &[u8]) -> Result<bool, String> {
+        vcs_res::shader_cache::precompile(container)
+    }
+
+    fn save_pipeline_cache(&self) {
+        vcs_res::pipeline::save_pipeline_cache();
+    }
+
     fn frames_begun(&self) -> u64 {
         frame::presents()
     }
@@ -524,6 +542,27 @@ mod tests {
         assert_eq!(props(1, 3), p(3, 1));
         assert_eq!(props(1, 4), HeapProperties::default());
         assert!(get(std::ptr::null_mut(), this(), 1, 1).is_null());
+    }
+
+    /// The shader-cache query says no pipeline library, as
+    /// `CreatePipelineLibrary` answers.
+    #[test]
+    fn the_shader_cache_query_reports_no_library() {
+        let mut flags = 0xFFu32;
+        assert_eq!(check_feature_support(std::ptr::null(), 19, (&raw mut flags).cast(), 4), S_OK);
+        assert_eq!(flags, 0);
+        assert_eq!(check_feature_support(std::ptr::null(), 19, (&raw mut flags).cast(), 8), E_INVALIDARG);
+    }
+
+    /// Every pipeline creation the console's device has is answered by the
+    /// resource side (none is left to the missing-method stub).
+    #[test]
+    fn pipeline_creation_slots_are_answered() {
+        let methods = vcs_res::device_methods();
+        for slot in [0x50, 0x58, 0x80, 0x1b8, 0x1c0, 0x1c8, 0x1e0, 0x1f0, 0x1f8, 0x210, 0x218, 0x298, 0x2b0] {
+            assert!(methods.iter().any(|m| m.0 == slot), "{slot:#x}");
+            assert_ne!(at(slot), object::missing_table::<{ object::DEVICE }, 160>()[slot / 8], "{slot:#x}");
+        }
     }
 
     #[test]

@@ -64,9 +64,16 @@ pub mod signature;
 /// the console's newest device interface lays them out.
 #[cfg(windows)]
 #[must_use]
-pub fn device_methods() -> [(usize, *const ()); 8] {
+pub fn device_methods() -> [(usize, *const ()); 15] {
     [
         (0x50, pipeline::create_graphics as *const ()),
+        (0x1b8, pipeline::create_derived_graphics as *const ()),
+        (0x1c0, pipeline::serialize::<16> as *const ()),
+        (0x1c8, pipeline::deserialize_graphics as *const ()),
+        (0x1e0, pipeline::create_graphics_x as *const ()),
+        (0x1f8, pipeline::create_derived_compute as *const ()),
+        (0x210, pipeline::serialize::<4> as *const ()),
+        (0x298, pipeline::create_library as *const ()),
         (0x58, pipeline::create_compute as *const ()),
         (0x80, root::create as *const ()),
         (0x148, signature::create as *const ()),
@@ -84,6 +91,9 @@ pub fn device_methods() -> [(usize, *const ()); 8] {
 pub fn command_signature(this: object::This) -> Option<(u32, Vec<[u32; 4]>)> {
     signature::layout(this).map(|(s, a)| (s, a.to_vec()))
 }
+
+#[cfg(windows)]
+pub use pipeline::host_pipeline_of;
 
 /// The serial a pipeline's packet carries (dword 5), which names it in a
 /// list's stream; 0 for null.
