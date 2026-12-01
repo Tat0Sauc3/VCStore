@@ -249,11 +249,16 @@ struct Heap {
     desc: HeapDesc,
     address: u64,
     kind: MemType,
+    /// The alignment (log2) its memory was taken at, or `None` when the memory is the
+    /// title's own (a heap opened on an existing allocation).
+    owned: Option<u32>,
 }
 
 impl Drop for Heap {
     fn drop(&mut self) {
-        memory::free_as(ObjectType::Resource, self.address, self.kind, 16, false, self.desc.size);
+        if let Some(align_log2) = self.owned {
+            memory::free_as(ObjectType::Resource, self.address, self.kind, align_log2, false, self.desc.size);
+        }
     }
 }
 
@@ -266,14 +271,32 @@ const fn mem_type(heap_kind: u32) -> MemType {
     if heap_kind == READBACK { MemType::GraphicsCacheable } else { MemType::GraphicsWriteCombined }
 }
 
-/// Device method `CreateHeap(desc, iid, out)`.
+/// The alignment (log2) of a heap's memory: the one its description asks for, 64 KiB
+/// when it asks none (4 MiB is the other the console takes, for multi-sampled
+/// resources); `None` when that is not a power of two.
+fn heap_alignment(desc: &HeapDesc) -> Option<u32> {
+    let alignment = desc.alignment.max(PAGE);
+    alignment.is_power_of_two().then(|| alignment.trailing_zeros())
+}
+
+/// Device method `CreateHeap(desc, iid, out)`: memory of the heap type's memory type, asked
+/// of the allocator at the alignment the description gives (the resources placed in it
+/// are aligned from its start; the allocator's attributes hold at most 512 KiB, larger
+/// blocks come in 2 MiB pages).
 pub extern "system" fn create_heap(_: This, desc: *const HeapDesc, iid: *const Iid, out: *mut This) -> HRESULT {
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
+    let Some(align_log2) = heap_alignment(&desc) else {
+        return E_INVALIDARG;
+    };
+    if out.is_null() && object::is(iid, &HEAP_IIDS) {
+        // Asked only whether creation would succeed: nothing is made.
+        return S_FALSE;
+    }
     let kind = mem_type(desc.properties.kind);
-    let Some(address) = memory::alloc_as(ObjectType::Resource, desc.size, kind, 16, false) else {
+    let Some(address) = memory::alloc_as(ObjectType::Resource, desc.size, kind, align_log2, false) else {
         return E_OUTOFMEMORY;
     };
     let h = Box::new(Heap {
@@ -281,6 +304,56 @@ pub extern "system" fn create_heap(_: This, desc: *const HeapDesc, iid: *const I
         desc,
         address,
         kind,
+        owned: Some(align_log2),
+    });
+    object::hand_out(HEAP, h, iid, &HEAP_IIDS, out)
+}
+
+/// Device method `CreateHeap1(desc, protected session, iid, out)`: [`create_heap`] with a
+/// protected session, which means nothing here (content protection is not emulated).
+pub extern "system" fn create_heap1(this: This, desc: *const HeapDesc, _protected: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    create_heap(this, desc, iid, out)
+}
+
+/// The whole allocation `address` lies in, as the host's (and so the title's) memory
+/// query gives it: its base and the bytes of all its regions; `None` for an address no
+/// allocation holds.
+fn allocation_around(address: u64) -> Option<(u64, u64)> {
+    use windows_sys::Win32::System::Memory::{MEM_FREE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let query = |at: u64| {
+        // SAFETY: an all-zero structure is valid; the query only reads the address map.
+        let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        // SAFETY: a query of any address is safe; it writes at most the structure.
+        let n = unsafe { VirtualQuery(at as *const std::ffi::c_void, &raw mut info, size_of::<MEMORY_BASIC_INFORMATION>()) };
+        (n != 0 && info.State != MEM_FREE).then_some(info)
+    };
+    let first = query(address)?;
+    let base = first.AllocationBase as u64;
+    let mut end = base;
+    while let Some(info) = query(end).filter(|i| i.AllocationBase as u64 == base) {
+        end = info.BaseAddress as u64 + info.RegionSize as u64;
+    }
+    (end > base).then_some((base, end - base))
+}
+
+/// Device method `OpenExistingHeapFromAddress(address, iid, out)`: a heap over the whole
+/// allocation the title made that `address` lies in, in system memory the CPU reaches
+/// (custom properties: write-back pages, the system pool); placed resources lie in it as
+/// in any heap. Its memory stays the title's.
+pub extern "system" fn open_heap_at(_: This, address: *const u8, iid: *const Iid, out: *mut This) -> HRESULT {
+    const CUSTOM: u32 = 4;
+    const WRITE_BACK: u32 = 3;
+    const SYSTEM_POOL: u32 = 1;
+    let Some((base, size)) = (!address.is_null()).then(|| allocation_around(address as u64)).flatten() else {
+        return E_INVALIDARG;
+    };
+    let properties = HeapProperties { kind: CUSTOM, cpu_page: WRITE_BACK, pool: SYSTEM_POOL, creation_nodes: 1, visible_nodes: 1 };
+    let h = Box::new(Heap {
+        object: Object::new(&HEAP_FUNCTIONS),
+        desc: HeapDesc { size, properties, alignment: PAGE, flags: 0 },
+        address: base,
+        kind: MemType::GraphicsCacheable,
+        owned: None,
     });
     object::hand_out(HEAP, h, iid, &HEAP_IIDS, out)
 }
@@ -496,6 +569,43 @@ pub extern "system" fn create_committed3(
     committed(properties, desc, 0, castable, iid, out)
 }
 
+/// Device method `CreateCommittedResource1(heap properties, heap flags, desc, state,
+/// clear, protected session, iid, out)`: [`create_committed`] with a protected session,
+/// which means nothing here (content protection is not emulated).
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn create_committed1(
+    _: This,
+    properties: *const HeapProperties,
+    _heap_flags: u32,
+    desc: *const ResourceDesc,
+    state: u32,
+    _clear: *const u8,
+    _protected: This,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    committed(properties, desc, state, Box::default(), iid, out)
+}
+
+/// Device method `CreateCommittedResource2(heap properties, heap flags, desc1, state,
+/// clear, protected session, iid, out)`: [`create_committed1`] for the newer description.
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn create_committed2(
+    _: This,
+    properties: *const HeapProperties,
+    _heap_flags: u32,
+    desc: *const ResourceDesc1,
+    state: u32,
+    _clear: *const u8,
+    _protected: This,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    // SAFETY: the title passes a description (null is tolerated).
+    let plain = unsafe { desc.as_ref() }.map(ResourceDesc1::plain);
+    committed(properties, plain.as_ref().map_or(std::ptr::null(), std::ptr::from_ref), state, Box::default(), iid, out)
+}
+
 /// Device method `CreatePlacedResource(heap, offset, desc, state, clear, iid, out)`.
 pub extern "system" fn create_placed(
     _: This,
@@ -519,7 +629,9 @@ pub extern "system" fn create_placed(
 }
 
 /// Device method `CreatePlacedResourceX(address, desc, state, clear, iid, out)`: at an
-/// address the title owns.
+/// address the title owns. Also `CreatePlacedResourceX1`, which passes the newer
+/// description (read here by its leading plain fields) and a layout where the state is
+/// (no layout value has the indirect-argument state's bit).
 pub extern "system" fn create_at_address(
     _: This,
     address: u64,
@@ -534,6 +646,131 @@ pub extern "system" fn create_at_address(
         return E_INVALIDARG;
     };
     make(desc, HeapProperties::default(), address, None, state, iid, out)
+}
+
+/// The formats a creation names its views may be cast to.
+fn castable_list(count: u32, formats: *const u32) -> Box<[u32]> {
+    if formats.is_null() || count == 0 {
+        Box::default()
+    } else {
+        // SAFETY: the title passes `count` formats.
+        unsafe { std::slice::from_raw_parts(formats, count as usize) }.into()
+    }
+}
+
+/// A placed resource at `offset` in heap `h`, from the plain description `desc` (null
+/// for none).
+#[allow(clippy::too_many_arguments)]
+fn placed(h: This, offset: u64, desc: Option<ResourceDesc>, state: u32, castable: Box<[u32]>, iid: *const Iid, out: *mut This) -> HRESULT {
+    let Some(desc) = desc else {
+        return E_INVALIDARG;
+    };
+    if h.is_null() {
+        return E_INVALIDARG;
+    }
+    let heap = heap(h);
+    make_castable(&desc, heap.desc.properties, heap.address + offset, None, state, castable, iid, out)
+}
+
+/// Device method `CreateReservedResource(desc, state, clear, iid, out)`: on the console a
+/// range of graphics addresses with no memory behind it until the title maps tiles of
+/// a heap into it (the queue's tile mappings).
+///
+/// **Shortcut, until tile mappings are answered**: the range is given its own memory, as
+/// a committed resource of the default heap type is, so the resource reads and writes
+/// as plain memory; tiles the title maps into it from a heap do not alias that heap.
+/// Its memory is counted as a committed resource's would be.
+pub extern "system" fn create_reserved(_: This, desc: *const ResourceDesc, state: u32, _clear: *const u8, iid: *const Iid, out: *mut This) -> HRESULT {
+    reserved(desc, state, Box::default(), iid, out)
+}
+
+fn reserved(desc: *const ResourceDesc, state: u32, castable: Box<[u32]>, iid: *const Iid, out: *mut This) -> HRESULT {
+    const DEFAULT: u32 = 1;
+    static SAID: std::sync::Once = std::sync::Once::new();
+    // SAFETY: the title passes a description (null is tolerated).
+    if let Some(d) = unsafe { desc.as_ref() } {
+        SAID.call_once(|| tracing::warn!(?d, "a reserved resource, given memory of its own: tile mappings into it are not followed (first of them)"));
+    }
+    let props = HeapProperties { kind: DEFAULT, ..HeapProperties::default() };
+    committed(&raw const props, desc, state, castable, iid, out)
+}
+
+/// Device method `CreateReservedResource1(desc, state, clear, protected session, iid,
+/// out)`: [`create_reserved`] with a protected session, which means nothing here.
+pub extern "system" fn create_reserved1(_: This, desc: *const ResourceDesc, state: u32, _clear: *const u8, _protected: This, iid: *const Iid, out: *mut This) -> HRESULT {
+    reserved(desc, state, Box::default(), iid, out)
+}
+
+/// Device method `CreateReservedResource2(desc, initial layout, clear, protected session,
+/// castable format count, castable formats, iid, out)`: [`create_reserved`] in a layout
+/// rather than a state, keeping the formats its views may be cast to.
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn create_reserved2(
+    _: This,
+    desc: *const ResourceDesc,
+    _layout: u32,
+    _clear: *const u8,
+    _protected: This,
+    castable_count: u32,
+    castable: *const u32,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    reserved(desc, 0, castable_list(castable_count, castable), iid, out)
+}
+
+/// Device method `CreatePlacedResource1(heap, offset, desc1, state, clear, iid, out)`:
+/// [`create_placed`] for the newer description.
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn create_placed1(_: This, h: This, offset: u64, desc: *const ResourceDesc1, state: u32, _clear: *const u8, iid: *const Iid, out: *mut This) -> HRESULT {
+    // SAFETY: the title passes a description (null is tolerated).
+    placed(h, offset, unsafe { desc.as_ref() }.map(ResourceDesc1::plain), state, Box::default(), iid, out)
+}
+
+/// Device method `CreatePlacedResource2(heap, offset, desc1, initial layout, clear,
+/// castable format count, castable formats, iid, out)`: [`create_placed1`] in a layout
+/// rather than a state (the work graph starts every resource in the common state either
+/// way), keeping the formats its views may be cast to.
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn create_placed2(
+    _: This,
+    h: This,
+    offset: u64,
+    desc: *const ResourceDesc1,
+    _layout: u32,
+    _clear: *const u8,
+    castable_count: u32,
+    castable: *const u32,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    // SAFETY: the title passes a description (null is tolerated).
+    placed(h, offset, unsafe { desc.as_ref() }.map(ResourceDesc1::plain), 0, castable_list(castable_count, castable), iid, out)
+}
+
+/// Device methods `CreateComponentPlacedResourceX(addresses, desc, state, clear, iid,
+/// out)` and `CreateComponentPlacedResourceX1` (the console's description: the plain one
+/// followed by colour-compression options, which change nothing here): a resource whose
+/// parts the title places at addresses of its own. Every form of the addresses starts
+/// with the samples' (or the whole resource's); the compression and hierarchical-depth
+/// metadata the others place are not emulated, so the resource lies at that first
+/// address.
+pub extern "system" fn create_component_placed(_: This, addresses: *const u64, desc: *const ResourceDesc, state: u32, _clear: *const u8, iid: *const Iid, out: *mut This) -> HRESULT {
+    // SAFETY: the title passes its addresses and a description (null is tolerated).
+    let (Some(&address), Some(desc)) = (unsafe { addresses.as_ref() }, unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    make(desc, HeapProperties::default(), address, None, state, iid, out)
+}
+
+/// Device method `CreateComponentPlacedResourceX2(addresses, desc1, initial layout,
+/// clear, iid, out)`: [`create_component_placed`] for the newer description, in a layout.
+pub extern "system" fn create_component_placed2(_: This, addresses: *const u64, desc: *const ResourceDesc1, _layout: u32, _clear: *const u8, iid: *const Iid, out: *mut This) -> HRESULT {
+    // SAFETY: the title passes its addresses and a description (null is tolerated).
+    let (Some(&address), Some(desc)) = (unsafe { addresses.as_ref() }, unsafe { desc.as_ref() }) else {
+        return E_INVALIDARG;
+    };
+    make(&desc.plain(), HeapProperties::default(), address, None, 0, iid, out)
 }
 
 /// Bytes of the view description a raw view starts with: the standard shader-resource
@@ -826,12 +1063,25 @@ pub extern "system" fn copyable_footprints1(
 /// The device methods this module answers besides those the device's own list places:
 /// (byte offset in the console's device table, method).
 #[must_use]
-pub fn device_methods() -> [(usize, *const ()); 4] {
+pub fn device_methods() -> [(usize, *const ()); 17] {
     [
+        (0xf0, create_reserved as *const ()),
         (0x130, copyable_footprints as *const ()),
+        (0x160, create_at_address as *const ()),
+        (0x168, create_component_placed as *const ()),
+        (0x268, create_component_placed as *const ()),
+        (0x2b8, open_heap_at as *const ()),
+        (0x2e0, create_committed1 as *const ()),
+        (0x2e8, create_heap1 as *const ()),
+        (0x2f0, create_reserved1 as *const ()),
         (0x2f8, allocation_info1 as *const ()),
         (0x360, allocation_info2 as *const ()),
+        (0x368, create_committed2 as *const ()),
+        (0x370, create_placed1 as *const ()),
         (0x380, copyable_footprints1 as *const ()),
+        (0x400, create_placed2 as *const ()),
+        (0x408, create_reserved2 as *const ()),
+        (0x430, create_component_placed2 as *const ()),
     ]
 }
 
@@ -1087,6 +1337,147 @@ mod tests {
         let mut total1 = 0;
         copyable_footprints1(std::ptr::null(), &desc1(ds), 0, 4, 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut total1);
         assert_eq!(total1, f.total);
+    }
+
+    /// Reserved resources of every version are made with memory of their own (the
+    /// module's shortcut), the newest with its castable formats; a capability test makes
+    /// nothing and no description is refused.
+    #[test]
+    fn reserved_resources_are_given_memory_of_their_own() {
+        let (null, clear): (This, *const u8) = (std::ptr::null(), std::ptr::null());
+        let tex = texture(256, 256, 1, 0, 0);
+        let mut r = null;
+        assert_eq!(create_reserved(null, &tex, 0, clear, &RESOURCE_IIDS[0], &mut r), S_OK);
+        assert_eq!((resource(r).size, resource(r).owned), (256 << 10, Some(MemType::GraphicsWriteCombined)));
+        assert_ne!(gpu_address(r), 0);
+        assert_eq!(release(r), 0);
+        assert_eq!(create_reserved1(null, &tex, 0, clear, null, &RESOURCE_IIDS[0], &mut r), S_OK);
+        assert_eq!(release(r), 0);
+        let castable = [28u32, 29];
+        assert_eq!(create_reserved2(null, &tex, 0, clear, null, 2, castable.as_ptr(), &RESOURCE_IIDS[0], &mut r), S_OK);
+        assert_eq!(castable_formats(r), &castable);
+        assert_eq!(release(r), 0);
+        assert_eq!(create_reserved(null, &tex, 0, clear, &RESOURCE_IIDS[0], std::ptr::null_mut()), S_FALSE);
+        assert_eq!(create_reserved(null, std::ptr::null(), 0, clear, &RESOURCE_IIDS[0], &mut r), E_INVALIDARG);
+    }
+
+    /// The module's device methods each have a slot of their own, in the console's
+    /// table.
+    #[test]
+    fn device_methods_have_slots_of_their_own() {
+        let offsets: Vec<usize> = device_methods().iter().map(|m| m.0).collect();
+        assert!(offsets.windows(2).all(|w| w[0] < w[1]), "sorted, none twice: {offsets:x?}");
+        assert!(offsets.iter().all(|&o| o % 8 == 0 && o / 8 < object::console_slots::DEVICE));
+    }
+
+    /// Heaps take the alignment their description asks (64 KiB when none, 4 MiB for
+    /// multi-sampled resources), refuse one that is not a power of two, answer a
+    /// capability test without making anything, and the newer creation is the same.
+    #[test]
+    fn heaps_take_the_alignment_they_ask_for() {
+        let hd = |alignment| HeapDesc { size: 1 << 20, properties: HeapProperties::default(), alignment, flags: 0 };
+        assert_eq!(heap_alignment(&hd(0)), Some(16));
+        assert_eq!(heap_alignment(&hd(PAGE)), Some(16));
+        assert_eq!(heap_alignment(&hd(MSAA)), Some(22));
+        assert_eq!(heap_alignment(&hd(3 << 16)), None);
+        let null: This = std::ptr::null();
+        let mut h = null;
+        assert_eq!(create_heap(null, &hd(3 << 16), &HEAP_IIDS[0], &mut h), E_INVALIDARG);
+        assert_eq!(create_heap(null, &hd(0), &HEAP_IIDS[0], std::ptr::null_mut()), S_FALSE);
+        assert_eq!(create_heap1(null, &hd(MSAA), null, &HEAP_IIDS[1], &mut h), S_OK);
+        assert_eq!(heap(h).owned, Some(22), "given back at the alignment it was taken at");
+        let mut back = hd(0);
+        heap_desc(h, &mut back);
+        assert_eq!((back.size, back.alignment), (1 << 20, MSAA));
+        assert_eq!(heap_release(h), 0);
+    }
+
+    /// A heap opened on an allocation the title made covers all of it from its base,
+    /// whatever address inside it is given, in CPU-reachable system memory, and leaves
+    /// the memory to the title; an address no allocation holds is refused.
+    #[test]
+    fn heaps_opened_on_an_allocation_cover_it_and_leave_it_to_the_title() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        let len = 3 * PAGE as usize;
+        // SAFETY: a fresh reservation of our own, committed, freed at the end.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!at.is_null());
+        let null: This = std::ptr::null();
+        let mut h = null;
+        // SAFETY: inside the allocation.
+        let inside = unsafe { at.cast::<u8>().add(PAGE as usize + 8) };
+        assert_eq!(open_heap_at(null, inside, &HEAP_IIDS[0], &mut h), S_OK);
+        assert_eq!((heap_address(h), heap(h).desc.size, heap(h).owned), (at as u64, len as u64, None));
+        assert_eq!((heap(h).desc.properties.kind, heap(h).desc.properties.cpu_page), (4, 3));
+        let mut r = null;
+        let d = buffer(100);
+        assert_eq!(create_placed(null, h, PAGE, &d, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut r), S_OK);
+        assert_eq!(gpu_address(r), at as u64 + PAGE);
+        assert_eq!(release(r), 0);
+        assert_eq!(heap_release(h), 0);
+        // SAFETY: the allocation is still the test's: writing to it shows it was not freed.
+        unsafe { inside.write(7) };
+        assert_eq!(open_heap_at(null, std::ptr::null(), &HEAP_IIDS[0], &mut h), E_INVALIDARG);
+        // SAFETY: our reservation, released once.
+        assert_ne!(unsafe { VirtualFree(at, 0, MEM_RELEASE) }, 0);
+    }
+
+    /// The newer placed creations lie in their heap at their offset, from the newer
+    /// description, the newest with its castable formats; component-placed resources lie
+    /// at their first address; the plain address-placed one at its address.
+    #[test]
+    fn placed_resources_of_every_version_lie_where_they_are_placed() {
+        let (null, clear): (This, *const u8) = (std::ptr::null(), std::ptr::null());
+        let hd = HeapDesc { size: 4 << 20, properties: HeapProperties::default(), alignment: 0, flags: 0 };
+        let mut h = null;
+        assert_eq!(create_heap(null, &hd, &HEAP_IIDS[0], &mut h), S_OK);
+        let d1 = desc1(texture(64, 64, 1, 0, 0));
+        let mut r = null;
+        assert_eq!(create_placed1(null, h, PAGE, &d1, 0, clear, &RESOURCE_IIDS[0], &mut r), S_OK);
+        assert_eq!((gpu_address(r), resource(r).desc.width), (heap_address(h) + PAGE, 64));
+        assert_eq!(release(r), 0);
+        let castable = [28u32];
+        assert_eq!(create_placed2(null, h, 2 * PAGE, &d1, 0, clear, 1, castable.as_ptr(), &RESOURCE_IIDS[0], &mut r), S_OK);
+        assert_eq!((gpu_address(r), castable_formats(r)), (heap_address(h) + 2 * PAGE, &castable[..]));
+        assert_eq!(release(r), 0);
+        assert_eq!(create_placed1(null, null, 0, &d1, 0, clear, &RESOURCE_IIDS[0], &mut r), E_INVALIDARG, "no heap");
+        assert_eq!(create_placed2(null, h, 0, std::ptr::null(), 0, clear, 0, std::ptr::null(), &RESOURCE_IIDS[0], &mut r), E_INVALIDARG);
+        // Depth samples, then hierarchical depth: the resource lies at the samples.
+        let at = heap_address(h);
+        let parts = [at + MSAA / 2, at + MSAA - PAGE];
+        let tex = texture(64, 64, 1, 0, DEPTH_STENCIL);
+        assert_eq!(create_component_placed(null, parts.as_ptr(), &tex, 0, clear, &RESOURCE_IIDS[0], &mut r), S_OK);
+        assert_eq!(gpu_address(r), parts[0]);
+        assert_eq!(release(r), 0);
+        assert_eq!(create_component_placed2(null, parts.as_ptr(), &desc1(tex), 0, clear, &RESOURCE_IIDS[0], &mut r), S_OK);
+        assert_eq!(gpu_address(r), parts[0]);
+        assert_eq!(release(r), 0);
+        assert_eq!(create_component_placed(null, std::ptr::null(), &tex, 0, clear, &RESOURCE_IIDS[0], &mut r), E_INVALIDARG);
+        assert_eq!(create_at_address(null, at + 3 * PAGE, &tex, 0, clear, &RESOURCE_IIDS[0], &mut r), S_OK);
+        assert_eq!(gpu_address(r), at + 3 * PAGE);
+        assert_eq!(release(r), 0);
+        assert_eq!(heap_release(h), 0);
+    }
+
+    /// The committed creations with a protected session take the description of their
+    /// version (the newer at its own layout) and make a resource of the heap type's
+    /// memory; a capability test makes nothing; no description is refused.
+    #[test]
+    fn committed_resources_with_a_session_are_made_from_their_descriptions() {
+        let props = HeapProperties { kind: READBACK, ..HeapProperties::default() };
+        let tex = texture(64, 64, 1, 0, 0);
+        let (null, clear): (This, *const u8) = (std::ptr::null(), std::ptr::null());
+        let mut r = null;
+        assert_eq!(create_committed1(null, &props, 0, &tex, 0, clear, null, &RESOURCE_IIDS[0], &mut r), S_OK);
+        assert_eq!((resource(r).desc.width, resource(r).size, resource(r).owned), (64, PAGE, Some(MemType::GraphicsCacheable)));
+        assert_eq!(release(r), 0);
+        let d1 = ResourceDesc1 { mip_region: [8, 8, 1], ..desc1(texture(256, 128, 1, 0, 0)) };
+        assert_eq!(create_committed2(null, &props, 0, &d1, 0, clear, null, &RESOURCE_IIDS[1], &mut r), S_OK);
+        assert_eq!((resource(r).desc.width, resource(r).desc.height, resource(r).size), (256, 128, 128 << 10));
+        assert_eq!(heap_properties(r, &mut HeapProperties::default(), std::ptr::null_mut()), S_OK);
+        assert_eq!(release(r), 0);
+        assert_eq!(create_committed2(null, &props, 0, &d1, 0, clear, null, &RESOURCE_IIDS[0], std::ptr::null_mut()), S_FALSE);
+        assert_eq!(create_committed2(null, &props, 0, std::ptr::null(), 0, clear, null, &RESOURCE_IIDS[0], &mut r), E_INVALIDARG);
     }
 
     /// The newer committed creation reads the newer description (the older one, then a
