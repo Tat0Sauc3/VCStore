@@ -1133,6 +1133,13 @@ fn close_request(message: u32, wparam: WPARAM, top_level: bool) -> Option<&'stat
     }
 }
 
+/// The player closed a window of the host's own (`vcstore run` presents into one beside
+/// the title's): the title ends as when its own window is closed ([`end_title`]), not
+/// by the C runtime's exit under its live threads, where its exit handlers assert.
+pub fn close_requested(why: &'static str) {
+    end_title(why, Box::new(|| {}));
+}
+
 /// Suspends the title as the console does when it ends it, runs `then`
 /// (once), then ends the process. Returns at once; later calls do nothing.
 pub(crate) fn end_title(why: &'static str, then: Box<dyn FnOnce() + Send>) {
