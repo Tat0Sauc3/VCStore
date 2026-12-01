@@ -70,10 +70,18 @@ impl Policy {
     }
 }
 
+/// What the writer thread is given: a capture to write, or the end. The end is said, not
+/// inferred from the senders going: the swap chain keeps its sink until it goes itself,
+/// after the captures have finished.
+enum Message {
+    Frame(Readback),
+    End,
+}
+
 /// The sink the swap chain calls.
 struct Sink {
     policy: Arc<std::sync::Mutex<Policy>>,
-    tx: Sender<Readback>,
+    tx: Sender<Message>,
 }
 
 impl CaptureSink for Sink {
@@ -81,14 +89,14 @@ impl CaptureSink for Sink {
         self.policy.lock().unwrap_or_else(std::sync::PoisonError::into_inner).wanted(Instant::now())
     }
     fn taken(&mut self, readback: Readback) {
-        let _ = self.tx.send(readback);
+        let _ = self.tx.send(Message::Frame(readback));
     }
 }
 
 /// The writer thread and what feeds it.
 pub struct Captures {
     policy: Arc<std::sync::Mutex<Policy>>,
-    tx: Option<Sender<Readback>>,
+    tx: Option<Sender<Message>>,
     thread: Option<JoinHandle<u32>>,
 }
 
@@ -97,9 +105,12 @@ fn name(dir: &std::path::Path, n: u32) -> PathBuf {
     dir.join(format!("frame-{n:05}.png"))
 }
 
-fn write_all(host: &D3d12Host, rx: &Receiver<Readback>, dir: &std::path::Path) -> u32 {
+fn write_all(host: &D3d12Host, rx: &Receiver<Message>, dir: &std::path::Path) -> u32 {
     let mut n = 0;
-    for r in rx {
+    for message in rx {
+        let Message::Frame(r) = message else {
+            break;
+        };
         let start = Instant::now();
         while host.queue_completed(r.queue) < r.value {
             if start.elapsed() > Duration::from_secs(10) {
@@ -150,13 +161,16 @@ impl Captures {
         ))
     }
 
-    /// The capture at the end (if under the cap), then waits for every file.
+    /// The capture at the end (if under the cap), then waits for every file (captures the
+    /// sink sends after this are not written).
     pub fn finish(mut self, last: Option<Readback>) -> u32 {
         let fits = self.policy.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take_last();
-        if let (true, Some(r), Some(tx)) = (fits, last, self.tx.as_ref()) {
-            let _ = tx.send(r);
+        if let Some(tx) = self.tx.take() {
+            if let (true, Some(r)) = (fits, last) {
+                let _ = tx.send(Message::Frame(r));
+            }
+            let _ = tx.send(Message::End);
         }
-        self.tx = None;
         self.thread.take().and_then(|t| t.join().ok()).unwrap_or(0)
     }
 
@@ -170,6 +184,29 @@ impl Captures {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The swap chain keeps its sink until it goes, after the captures finish: finishing
+    /// does not wait for every sender to go (a closed window hung the run's end there).
+    /// Only with `VCSTORE_TEST_DEVICE` set (`1`: the default adapter, `warp`: WARP).
+    #[test]
+    fn finishing_does_not_wait_for_the_swap_chains_sink() {
+        let Ok(v) = std::env::var("VCSTORE_TEST_DEVICE") else {
+            return;
+        };
+        let device = vcs_gpu_back::d3d12::create_device(v.eq_ignore_ascii_case("warp"), false)
+            .expect("a device");
+        let host = Arc::new(D3d12Host::new(&device, false).expect("host"));
+        let run = std::env::temp_dir().join(format!("vcstore-captures-{}", std::process::id()));
+        let (captures, sink) = Captures::start(host, &run).expect("started");
+        let (done, finished) = channel();
+        std::thread::spawn(move || {
+            let _ = done.send(captures.finish(None));
+        });
+        let written = finished.recv_timeout(Duration::from_secs(10));
+        drop(sink);
+        let _ = std::fs::remove_dir_all(&run);
+        assert_eq!(written, Ok(0), "finish returned while the sink was still held");
+    }
 
     #[test]
     fn intervals_are_read_and_bad_values_turn_it_off() {
