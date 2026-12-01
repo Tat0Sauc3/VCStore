@@ -38,6 +38,30 @@ const CAP: LevelFilter = if cfg!(feature = "diagnostics") {
 /// Lines waiting for the writing thread at most.
 const QUEUE: usize = 16_384;
 
+/// Lines handed to the writing thread, and lines it wrote: [`flush`] waits for the
+/// second to reach the first.
+static SENT: AtomicU64 = AtomicU64::new(0);
+static WRITTEN: AtomicU64 = AtomicU64::new(0);
+
+/// Waits until every line handed to the writing thread so far is written, for at most
+/// `wait`; whether they were. A process that ends itself (`TerminateProcess` at the end
+/// of a suspended title) lost the lines still queued: the run's last summaries.
+pub fn flush(wait: std::time::Duration) -> bool {
+    caught_up(&SENT, &WRITTEN, wait)
+}
+
+fn caught_up(sent: &AtomicU64, written: &AtomicU64, wait: std::time::Duration) -> bool {
+    let target = sent.load(Ordering::SeqCst);
+    let start = std::time::Instant::now();
+    while written.load(Ordering::SeqCst) < target {
+        if start.elapsed() >= wait {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    true
+}
+
 /// Lines dropped because the queue was full, since the last time that was said.
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
@@ -72,8 +96,13 @@ impl Drop for Line {
             return;
         }
         let bytes = std::mem::take(&mut self.bytes);
-        if let Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) = self.queue.try_send((self.to, bytes)) {
-            DROPPED.fetch_add(1, Ordering::Relaxed);
+        match self.queue.try_send((self.to, bytes)) {
+            Ok(()) => {
+                SENT.fetch_add(1, Ordering::SeqCst);
+            }
+            Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => {
+                DROPPED.fetch_add(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -106,6 +135,7 @@ fn write_lines(lines: Receiver<(To, Vec<u8>)>, mut file: Option<std::fs::File>) 
                 }
             }
         }
+        WRITTEN.fetch_add(1, Ordering::SeqCst);
         let dropped = DROPPED.swap(0, Ordering::Relaxed);
         if dropped > 0 {
             let note = format!("[log] {dropped} lines dropped: the writing thread fell behind\n");
@@ -189,4 +219,21 @@ fn init_sync(filter: EnvFilter, file: Option<std::fs::File>) {
         .with(tracing_subscriber::fmt::layer().with_target(true).with_writer(std::io::stderr))
         .with(file)
         .try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flushing_waits_for_the_lines_handed_over_and_no_longer() {
+        let (sent, written) = (AtomicU64::new(3), AtomicU64::new(1));
+        let wait = std::time::Duration::from_millis(20);
+        assert!(!caught_up(&sent, &written, wait), "two lines not written yet");
+        written.store(3, Ordering::SeqCst);
+        assert!(caught_up(&sent, &written, wait));
+        // Lines handed over after the call began are not waited for.
+        let (sent, written) = (AtomicU64::new(0), AtomicU64::new(0));
+        assert!(caught_up(&sent, &written, wait), "nothing queued (or VCSTORE_LOG_SYNC)");
+    }
 }

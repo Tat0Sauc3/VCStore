@@ -379,7 +379,8 @@ pub fn at_exit(f: fn()) {
 pub(crate) static EXITING_CALLS: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-/// Runs what [`at_exit`] gathered, the first time only.
+/// Runs what [`at_exit`] gathered, the first time only, then waits (briefly) for the log
+/// to write them: every way out ends the process soon after.
 pub fn exiting() {
     #[cfg(test)]
     EXITING_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -390,6 +391,7 @@ pub fn exiting() {
             f();
         }
     });
+    vcs_core::logging::flush(std::time::Duration::from_millis(500));
 }
 
 /// The CRT's `exit`, through which the title's entry point returns: logs
