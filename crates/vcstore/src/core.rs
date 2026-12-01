@@ -306,6 +306,16 @@ fn log_seams(gpu: bool, mem: &str) {
     }
 }
 
+/// What [`log_at_end`] reads: `mem` and the command front of the run.
+static AT_END: std::sync::OnceLock<(Arc<SharedMem>, Arc<StreamFront>)> = std::sync::OnceLock::new();
+
+/// The run's counters, last in its log (a `kernel::at_exit` summary).
+fn log_at_end() {
+    if let Some((mem, front)) = AT_END.get() {
+        tracing::info!(mem = ?mem.counters(), front = ?front.counters(), "at the end");
+    }
+}
+
 /// `vcstore run` (module documentation).
 pub fn run(run: &Run, folder: &RunFolder) -> Result<u32> {
     vcs_hle::modules::lifecycle::wait_for_previous();
@@ -346,6 +356,10 @@ pub fn run(run: &Run, folder: &RunFolder) -> Result<u32> {
     let ctx = gpu.as_ref().and_then(|g| g.context(&mem));
     let plugged = plug::gpu_front(ctx.as_ref());
     tracing::info!("gpu-front: {}", plugged.front.name());
+    // The counters close the log however the run ends: here, or when a closed window ends
+    // the suspended title (which ends the process before this function returns).
+    let _ = AT_END.set((Arc::clone(&mem), Arc::clone(&plugged.front)));
+    vcs_hle::modules::kernel::at_exit(log_at_end);
     vcs_hle::seam::gpu::install(plugged.gpu_side);
     vcs_device::heap::install_xg_views();
     vcs_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
@@ -409,7 +423,7 @@ pub fn run(run: &Run, folder: &RunFolder) -> Result<u32> {
         g.waits.stop();
         g.close();
     }
-    tracing::info!(mem = ?mem.counters(), front = ?plugged.front.counters(), "at the end");
+    // Logs "at the end" (`log_at_end`) with the other summaries.
     vcs_hle::modules::kernel::exiting();
     let ended = result.lock().unwrap_or_else(PoisonError::into_inner).take();
     if let Some(code) = ended {
