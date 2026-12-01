@@ -6,7 +6,8 @@
 //! the front ([`crate::registry::Registry`]) and declared to the work graph.
 //!
 //! Sizes: buffers take their width. **Textures take an estimate** (each mip's texels at
-//! the format's size, rounded to 64 KiB), not the console's tiled layout: a title that
+//! the format's size, rounded to the alignment the console's placement rules give them,
+//! [`placement`]), not the console's tiled layout: a title that
 //! places textures by the sizes it is told is given room, not the console's exact
 //! numbers. The console's layouts come with the detiling work in `vcs-res`.
 
@@ -77,12 +78,26 @@ pub struct HeapDesc {
 
 /// `D3D12_RESOURCE_ALLOCATION_INFO`.
 #[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AllocationInfo {
     pub size: u64,
     pub alignment: u64,
 }
 
+/// `D3D12_RESOURCE_ALLOCATION_INFO1`: where one resource of several goes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AllocationInfo1 {
+    pub offset: u64,
+    pub alignment: u64,
+    pub size: u64,
+}
+
 const BUFFER: u32 = 1;
+const TEXTURE_3D: u32 = 4;
+/// Resource flags that rule out the small placement of single-sampled textures.
+const RENDER_TARGET: u32 = 0x1;
+const DEPTH_STENCIL: u32 = 0x2;
 /// The console's resource flag for buffers indirect execution reads.
 const ALLOW_INDIRECT_BUFFER: u32 = 0x2_0000;
 /// The resource state of indirect arguments.
@@ -90,40 +105,142 @@ const INDIRECT_ARGUMENT: u32 = 0x200;
 /// Heap type: read-back (CPU-cached; everything else write-combined).
 const READBACK: u32 = 3;
 
+/// The default placement alignment, and the multiple buffer sizes are rounded to.
 const PAGE: u64 = 64 << 10;
+/// The placement a single-sampled texture of at most a page may ask for.
+const SMALL: u64 = 4 << 10;
+/// The default placement alignment of multi-sampled textures, and the largest a
+/// multi-sampled texture may be to ask for a page instead.
+const MSAA: u64 = 4 << 20;
 
-/// Bytes per 4x4 block (block-compressed formats) or per texel, and whether blocks.
-fn texel_bytes(format: u32) -> (u64, bool) {
-    match format {
-        70..=72 | 79..=81 => (8, true),
-        73..=78 | 82..=84 | 94..=99 => (16, true),
-        1..=4 => (16, false),
-        5..=8 => (12, false),
-        9..=22 => (8, false),
-        48..=60 | 85..=86 => (2, false),
-        61..=65 => (1, false),
-        _ => (4, false),
-    }
+/// Bytes per element and the element's width and height in texels (4x4 blocks for
+/// block compression, 2x1 for the packed 4:2:2 formats), by DXGI format number;
+/// `None` for formats with no element (1-bit, video). The console adds 116/117 (10-bit
+/// float colour), 118-120 (16-bit depth with 8-bit stencil, two planes: 3 bytes a
+/// texel together), 189 (signed 10-bit colour), 190 (two 4-bit channels) and 191 (24/8
+/// colour).
+fn element(format: u32) -> Option<(u64, u64, u64)> {
+    Some(match format {
+        1..=4 => (16, 1, 1),
+        5..=8 => (12, 1, 1),
+        9..=22 => (8, 1, 1),
+        68 | 69 => (4, 2, 1),
+        23..=47 | 67 | 87..=93 | 116 | 117 | 189 | 191 => (4, 1, 1),
+        118..=120 => (3, 1, 1),
+        48..=59 | 85 | 86 | 115 => (2, 1, 1),
+        60..=65 | 190 => (1, 1, 1),
+        70..=72 | 79..=81 => (8, 4, 4),
+        73..=78 | 82..=84 | 94..=99 => (16, 4, 4),
+        _ => return None,
+    })
 }
 
-/// The bytes a resource takes (module documentation), rounded to 64 KiB.
+/// The mip levels a texture has: 0 asks for the whole chain, down to 1x1x1.
+fn mip_count(d: &ResourceDesc) -> u32 {
+    if d.mip_levels != 0 {
+        return u32::from(d.mip_levels);
+    }
+    let depth = if d.dimension == TEXTURE_3D { u64::from(d.depth_or_array_size) } else { 1 };
+    let largest = d.width.max(u64::from(d.height)).max(depth).max(1);
+    64 - largest.leading_zeros()
+}
+
+/// The bytes of a texture's texels (module documentation: an estimate, not the
+/// console's tiled layout), before any rounding; `None` on overflow. Formats with no
+/// element count 4 bytes a texel.
+fn texture_bytes(d: &ResourceDesc) -> Option<u64> {
+    let (bytes, bw, bh) = element(d.format).unwrap_or((4, 1, 1));
+    let (depth, layers) = if d.dimension == TEXTURE_3D {
+        (u64::from(d.depth_or_array_size.max(1)), 1)
+    } else {
+        (1, u64::from(d.depth_or_array_size.max(1)))
+    };
+    let mut total = 0u64;
+    for m in 0..mip_count(d).min(64) {
+        let w = (d.width >> m).max(1).div_ceil(bw);
+        let h = (u64::from(d.height) >> m).max(1).div_ceil(bh);
+        let z = (depth >> m).max(1);
+        total = total.checked_add(w.checked_mul(h)?.checked_mul(z)?.checked_mul(bytes)?)?;
+    }
+    total.checked_mul(layers)?.checked_mul(u64::from(d.sample_count.max(1)))
+}
+
+/// Where a resource may be placed: its size and alignment as the console's allocation
+/// info gives them, or `None` for a description it refuses.
+///
+/// - Buffers take their width rounded up to 64 KiB, at 64 KiB (or the larger
+///   power of two they ask for).
+/// - Textures are aligned at 64 KiB, 4 MiB when multi-sampled. A texture that asks
+///   for less (the small placements: 4 KiB single-sampled, 64 KiB multi-sampled) gets
+///   it when it is no larger than its default alignment and, single-sampled, is
+///   neither a render target nor a depth buffer; otherwise it gets the default.
+/// - A larger power of two asked for is kept; an alignment that is not a power of
+///   two is refused.
+/// - The size is rounded up to the alignment.
+#[must_use]
+pub fn placement(d: &ResourceDesc) -> Option<AllocationInfo> {
+    if d.alignment != 0 && !d.alignment.is_power_of_two() {
+        return None;
+    }
+    if d.dimension == BUFFER {
+        let alignment = d.alignment.max(PAGE);
+        let size = d.width.max(1).checked_next_multiple_of(PAGE)?.checked_next_multiple_of(alignment)?;
+        return Some(AllocationInfo { size, alignment });
+    }
+    if !(2..=TEXTURE_3D).contains(&d.dimension) || d.width == 0 || d.height == 0 {
+        return None;
+    }
+    let bytes = texture_bytes(d)?;
+    let multi = d.sample_count > 1;
+    let (small, default) = if multi { (PAGE, MSAA) } else { (SMALL, PAGE) };
+    let fits = bytes <= default && (multi || d.flags & (RENDER_TARGET | DEPTH_STENCIL) == 0);
+    let alignment = match d.alignment {
+        0 => default,
+        a if a < default => {
+            if fits {
+                a.max(small)
+            } else {
+                default
+            }
+        }
+        a => a,
+    };
+    Some(AllocationInfo { size: bytes.max(1).checked_next_multiple_of(alignment)?, alignment })
+}
+
+/// The bytes a resource takes: a buffer its width, a texture its [`placement`] size
+/// (64 KiB pages for descriptions [`placement`] refuses).
 #[must_use]
 pub fn size_of_resource(d: &ResourceDesc) -> u64 {
     if d.dimension == BUFFER {
         return d.width.max(1);
     }
-    let (bytes, blocks) = texel_bytes(d.format);
-    let mips = u32::from(d.mip_levels.max(1));
-    let layers = u64::from(d.depth_or_array_size.max(1));
-    let samples = u64::from(d.sample_count.max(1));
-    let mut total = 0u64;
-    for m in 0..mips {
-        let w = (d.width >> m).max(1);
-        let h = u64::from((d.height >> m).max(1));
-        let texels = if blocks { w.div_ceil(4) * h.div_ceil(4) } else { w * h };
-        total = total.saturating_add(texels * bytes * layers * samples);
+    placement(d).map_or_else(|| texture_bytes(d).unwrap_or(0).max(1).next_multiple_of(PAGE), |p| p.size)
+}
+
+/// Resources one after another as the fields of a C structure, as the console's
+/// allocation info lays them out: each at the next multiple of its alignment, the
+/// whole aligned at the largest and its size rounded up to it. `each` learns where
+/// each one goes. A description refused ([`placement`]) makes the whole size
+/// `u64::MAX` (the console's failure) and is told `u64::MAX` for its offset and size.
+fn place<'a>(descs: impl Iterator<Item = &'a ResourceDesc>, mut each: impl FnMut(usize, AllocationInfo1)) -> AllocationInfo {
+    let (mut end, mut alignment, mut refused) = (0u64, 1, false);
+    for (i, d) in descs.enumerate() {
+        let Some(p) = placement(d) else {
+            tracing::warn!(?d, "allocation info: a description refused");
+            refused = true;
+            each(i, AllocationInfo1 { offset: u64::MAX, alignment: 0, size: u64::MAX });
+            continue;
+        };
+        let offset = end.next_multiple_of(p.alignment);
+        each(i, AllocationInfo1 { offset, alignment: p.alignment, size: p.size });
+        end = offset.saturating_add(p.size);
+        alignment = alignment.max(p.alignment);
     }
-    total.next_multiple_of(PAGE)
+    if refused {
+        return AllocationInfo { size: u64::MAX, alignment: 0 };
+    }
+    AllocationInfo { size: end.next_multiple_of(alignment), alignment }
 }
 
 #[repr(C)]
@@ -444,22 +561,278 @@ pub extern "system" fn create_raw_uav(this: This, resource: *const ResourceDesc,
 }
 
 /// Device method `GetResourceAllocationInfo(visible, count, descs)`, returned through
-/// the caller's room.
+/// the caller's room (the first argument, before the device: the console's table is
+/// of plain function pointers). The node mask means nothing on one GPU.
 pub extern "system" fn allocation_info(out: *mut AllocationInfo, _: This, _visible: u32, count: u32, descs: *const ResourceDesc) -> *mut AllocationInfo {
-    let mut size = 0u64;
-    let mut alignment = PAGE;
-    if !descs.is_null() {
+    let descs = if descs.is_null() {
+        &[][..]
+    } else {
         // SAFETY: the title passes `count` descriptions.
-        for d in unsafe { std::slice::from_raw_parts(descs, count as usize) } {
-            alignment = alignment.max(d.alignment);
-            size = size.next_multiple_of(alignment) + size_of_resource(d).next_multiple_of(PAGE);
-        }
-    }
+        unsafe { std::slice::from_raw_parts(descs, count as usize) }
+    };
+    let answer = place(descs.iter(), |_, _| ());
     if !out.is_null() {
         // SAFETY: the caller's room for the answer.
-        unsafe { out.write(AllocationInfo { size, alignment }) };
+        unsafe { out.write(answer) };
     }
     out
+}
+
+/// `D3D12_RESOURCE_DESC1`: the plain description's fields, then a sampler-feedback mip
+/// region (width, height, depth) in the 4 bytes the plain one ends with as padding and
+/// after: 64 bytes, read at that stride in an array.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct ResourceDesc1 {
+    pub dimension: u32,
+    pub alignment: u64,
+    pub width: u64,
+    pub height: u32,
+    pub depth_or_array_size: u16,
+    pub mip_levels: u16,
+    pub format: u32,
+    pub sample_count: u32,
+    pub sample_quality: u32,
+    pub layout: u32,
+    pub flags: u32,
+    pub mip_region: [u32; 3],
+}
+const _: () = assert!(size_of::<ResourceDesc1>() == 64);
+const _: () = assert!(std::mem::offset_of!(ResourceDesc1, mip_region) == 52);
+
+impl ResourceDesc1 {
+    /// The plain description it starts with.
+    #[must_use]
+    pub const fn plain(&self) -> ResourceDesc {
+        ResourceDesc {
+            dimension: self.dimension,
+            alignment: self.alignment,
+            width: self.width,
+            height: self.height,
+            depth_or_array_size: self.depth_or_array_size,
+            mip_levels: self.mip_levels,
+            format: self.format,
+            sample_count: self.sample_count,
+            sample_quality: self.sample_quality,
+            layout: self.layout,
+            flags: self.flags,
+        }
+    }
+}
+
+/// [`allocation_info`] that also writes where each resource goes into `each` (null:
+/// not wanted; else room for `descs.len()` entries).
+fn allocation_info_each(out: *mut AllocationInfo, descs: &[ResourceDesc], each: *mut AllocationInfo1) -> *mut AllocationInfo {
+    let answer = place(descs.iter(), |i, one| {
+        if !each.is_null() {
+            // SAFETY: the title passes room for one entry per description.
+            unsafe { each.add(i).write(one) };
+        }
+    });
+    if !out.is_null() {
+        // SAFETY: the caller's room for the answer.
+        unsafe { out.write(answer) };
+    }
+    out
+}
+
+/// Device method `GetResourceAllocationInfo1(visible, count, descs, each)`:
+/// [`allocation_info`], also telling where each resource goes in the whole (its offset,
+/// alignment and size).
+pub extern "system" fn allocation_info1(out: *mut AllocationInfo, _: This, _visible: u32, count: u32, descs: *const ResourceDesc, each: *mut AllocationInfo1) -> *mut AllocationInfo {
+    let descs = if descs.is_null() {
+        &[][..]
+    } else {
+        // SAFETY: the title passes `count` descriptions.
+        unsafe { std::slice::from_raw_parts(descs, count as usize) }
+    };
+    allocation_info_each(out, descs, each)
+}
+
+/// Device method `GetResourceAllocationInfo2(visible, count, descs1, each)`:
+/// [`allocation_info1`] for the newer descriptions (the mip region changes nothing here:
+/// sampler-feedback maps are sized as their own format says).
+pub extern "system" fn allocation_info2(out: *mut AllocationInfo, _: This, _visible: u32, count: u32, descs: *const ResourceDesc1, each: *mut AllocationInfo1) -> *mut AllocationInfo {
+    let plain: Vec<ResourceDesc> = if descs.is_null() {
+        Vec::new()
+    } else {
+        // SAFETY: the title passes `count` descriptions.
+        unsafe { std::slice::from_raw_parts(descs, count as usize) }.iter().map(ResourceDesc1::plain).collect()
+    };
+    allocation_info_each(out, &plain, each)
+}
+
+/// `D3D12_PLACED_SUBRESOURCE_FOOTPRINT`: where a subresource lies in a buffer, and its
+/// format, size in texels and row pitch.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlacedFootprint {
+    pub offset: u64,
+    pub format: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub row_pitch: u32,
+}
+const _: () = assert!(size_of::<PlacedFootprint>() == 32);
+
+/// The console's row-pitch and placement alignments of subresources in buffers (both
+/// 256 bytes, where a PC asks 512 for placement).
+const PITCH: u64 = 256;
+const PLACEMENT: u64 = 256;
+/// The most subresources a resource may have.
+const MAX_SUBRESOURCES: u32 = 30_720;
+const R32_TYPELESS: u32 = 39;
+const R16_TYPELESS: u32 = 53;
+const R8_TYPELESS: u32 = 60;
+
+/// A texture format's planes as copies see them: the format each plane copies as. Depth
+/// with stencil has two (the depth plane, then the stencil plane at a byte a texel);
+/// every other format one, itself.
+fn planes(format: u32) -> ([u32; 2], u32) {
+    match format {
+        19..=22 | 44..=47 => ([R32_TYPELESS, R8_TYPELESS], 2),
+        118..=120 => ([R16_TYPELESS, R8_TYPELESS], 2),
+        _ => ([format, 0], 1),
+    }
+}
+
+/// One subresource's footprint (at offset 0), its row count and its unpadded row size;
+/// `None` for an index past the resource's subresources or a format with no element.
+fn subresource(d: &ResourceDesc, index: u32) -> Option<(PlacedFootprint, u32, u64)> {
+    if d.dimension == BUFFER {
+        let footprint = PlacedFootprint {
+            offset: 0,
+            format: 0,
+            width: u32::try_from(d.width).ok()?,
+            height: 1,
+            depth: 1,
+            row_pitch: u32::try_from(d.width.checked_next_multiple_of(PITCH)?).ok()?,
+        };
+        return (index == 0).then_some((footprint, 1, d.width));
+    }
+    if !(2..=TEXTURE_3D).contains(&d.dimension) || d.width == 0 || d.height == 0 {
+        return None;
+    }
+    let mips = mip_count(d);
+    let layers = if d.dimension == TEXTURE_3D { 1 } else { u32::from(d.depth_or_array_size.max(1)) };
+    let ([depth_plane, stencil_plane], count) = planes(d.format);
+    let mip = index % mips;
+    let format = match index / mips / layers {
+        0 => depth_plane,
+        1 if count == 2 => stencil_plane,
+        _ => return None,
+    };
+    let (bytes, bw, bh) = element(format)?;
+    let width = (d.width >> mip).max(1).next_multiple_of(bw);
+    let height = (u64::from(d.height) >> mip).max(1).next_multiple_of(bh);
+    let depth = if d.dimension == TEXTURE_3D { (u32::from(d.depth_or_array_size) >> mip).max(1) } else { 1 };
+    let row_size = width / bw * bytes;
+    let footprint = PlacedFootprint {
+        offset: 0,
+        format,
+        width: u32::try_from(width).ok()?,
+        height: u32::try_from(height).ok()?,
+        depth,
+        row_pitch: u32::try_from(row_size.checked_next_multiple_of(PITCH)?).ok()?,
+    };
+    Some((footprint, u32::try_from(height / bh).ok()?, row_size))
+}
+
+/// Subresources `first..first + count` of a resource laid out one after another in a
+/// buffer from `base`, as the console's copyable footprints give them: rows at a 256-byte
+/// pitch, each subresource at the next multiple of 256 bytes past `base`, the total the
+/// bytes from `base` to the end of the last one's last row. Each out array is null or
+/// holds `count` entries. A description or range it refuses fills every output with all
+/// ones (the console's failure).
+#[allow(clippy::too_many_arguments)]
+fn footprints(d: Option<&ResourceDesc>, first: u32, count: u32, base: u64, layouts: *mut PlacedFootprint, rows: *mut u32, row_sizes: *mut u64, total: *mut u64) {
+    let all: Option<Vec<_>> = d.filter(|_| first.checked_add(count).is_some_and(|end| end <= MAX_SUBRESOURCES)).and_then(|d| {
+        let mut end = 0u64;
+        (first..first + count)
+            .map(|s| {
+                let (mut footprint, row_count, row_size) = subresource(d, s)?;
+                let offset = end.next_multiple_of(PLACEMENT);
+                footprint.offset = base.checked_add(offset)?;
+                let lines = u64::from(row_count) * u64::from(footprint.depth);
+                end = offset.checked_add(u64::from(footprint.row_pitch).checked_mul(lines.saturating_sub(1))?)?.checked_add(row_size)?;
+                Some((footprint, row_count, row_size, end))
+            })
+            .collect()
+    });
+    let none = PlacedFootprint { offset: u64::MAX, format: u32::MAX, width: u32::MAX, height: u32::MAX, depth: u32::MAX, row_pitch: u32::MAX };
+    if all.is_none() {
+        tracing::warn!(?d, first, count, "copyable footprints: a description refused");
+    }
+    for i in 0..count as usize {
+        let (layout, row_count, row_size) = all.as_ref().map_or((none, u32::MAX, u64::MAX), |a| (a[i].0, a[i].1, a[i].2));
+        // SAFETY: each output is null or holds `count` entries.
+        unsafe {
+            if !layouts.is_null() {
+                layouts.add(i).write(layout);
+            }
+            if !rows.is_null() {
+                rows.add(i).write(row_count);
+            }
+            if !row_sizes.is_null() {
+                row_sizes.add(i).write(row_size);
+            }
+        }
+    }
+    if !total.is_null() {
+        let bytes = all.map_or(u64::MAX, |a| a.last().map_or(0, |l| l.3));
+        // SAFETY: checked non-null.
+        unsafe { total.write(bytes) };
+    }
+}
+
+/// Device method `GetCopyableFootprints(desc, first, count, base, layouts, rows, row
+/// sizes, total)` ([`footprints`]).
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn copyable_footprints(
+    _: This,
+    desc: *const ResourceDesc,
+    first: u32,
+    count: u32,
+    base: u64,
+    layouts: *mut PlacedFootprint,
+    rows: *mut u32,
+    row_sizes: *mut u64,
+    total: *mut u64,
+) {
+    // SAFETY: the title passes a description (null is tolerated).
+    footprints(unsafe { desc.as_ref() }, first, count, base, layouts, rows, row_sizes, total);
+}
+
+/// Device method `GetCopyableFootprints1`: [`copyable_footprints`] for the newer
+/// description.
+#[allow(clippy::too_many_arguments)]
+pub extern "system" fn copyable_footprints1(
+    _: This,
+    desc: *const ResourceDesc1,
+    first: u32,
+    count: u32,
+    base: u64,
+    layouts: *mut PlacedFootprint,
+    rows: *mut u32,
+    row_sizes: *mut u64,
+    total: *mut u64,
+) {
+    // SAFETY: the title passes a description (null is tolerated).
+    let plain = unsafe { desc.as_ref() }.map(ResourceDesc1::plain);
+    footprints(plain.as_ref(), first, count, base, layouts, rows, row_sizes, total);
+}
+
+/// The device methods this module answers besides those the device's own list places:
+/// (byte offset in the console's device table, method).
+#[must_use]
+pub fn device_methods() -> [(usize, *const ()); 4] {
+    [
+        (0x130, copyable_footprints as *const ()),
+        (0x2f8, allocation_info1 as *const ()),
+        (0x360, allocation_info2 as *const ()),
+        (0x380, copyable_footprints1 as *const ()),
+    ]
 }
 
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
@@ -551,6 +924,169 @@ mod tests {
         assert_eq!(size_of_resource(&tex), 256 * 256 * 4);
         let bc1 = ResourceDesc { format: 71, ..tex };
         assert_eq!(size_of_resource(&bc1), PAGE, "32 KiB of blocks, a page");
+        let chain = ResourceDesc { mip_levels: 0, ..tex };
+        assert_eq!(mip_count(&chain), 9, "0 mips: the whole chain");
+        let volume = ResourceDesc { dimension: TEXTURE_3D, width: 64, height: 64, depth_or_array_size: 16, mip_levels: 2, ..tex };
+        assert_eq!(texture_bytes(&volume), Some(64 * 64 * 16 * 4 + 32 * 32 * 8 * 4), "depth halves with each mip");
+    }
+
+    fn texture(width: u64, height: u32, samples: u32, alignment: u64, flags: u32) -> ResourceDesc {
+        ResourceDesc { dimension: 3, alignment, width, height, mip_levels: 1, format: 28, sample_count: samples, flags, ..buffer(0) }
+    }
+
+    fn info(descs: &[ResourceDesc]) -> AllocationInfo {
+        let mut out = AllocationInfo { size: 1, alignment: 1 };
+        let back = allocation_info(&mut out, std::ptr::null(), 0, descs.len() as u32, descs.as_ptr());
+        assert_eq!(back, &raw mut out, "the answer's room comes back");
+        out
+    }
+
+    /// The console's placement rules: buffers in 64 KiB pages, textures at 64 KiB or
+    /// 4 MiB multi-sampled, the small placements only for textures that fit them, a
+    /// larger alignment asked for kept, and the size a multiple of the alignment.
+    #[test]
+    fn allocation_info_follows_the_consoles_alignment_rules() {
+        let page = AllocationInfo { size: PAGE, alignment: PAGE };
+        assert_eq!(info(&[buffer(100)]), page, "buffers: their width in 64 KiB pages");
+        assert_eq!(info(&[buffer(PAGE + 1)]), AllocationInfo { size: 2 * PAGE, alignment: PAGE });
+        assert_eq!(info(&[ResourceDesc { alignment: SMALL, ..buffer(100) }]), page, "buffers never take the small placement");
+        assert_eq!(info(&[texture(16, 16, 1, 0, 0)]), page, "a small texture asking nothing: a page");
+        assert_eq!(info(&[texture(16, 16, 1, SMALL, 0)]), AllocationInfo { size: SMALL, alignment: SMALL }, "small placement");
+        assert_eq!(info(&[texture(64, 64, 1, SMALL, 0)]), AllocationInfo { size: 16 << 10, alignment: SMALL }, "16 KiB at 4 KiB");
+        assert_eq!(info(&[texture(256, 256, 1, SMALL, 0)]), AllocationInfo { size: 256 << 10, alignment: PAGE }, "too large for it: the default");
+        assert_eq!(info(&[texture(16, 16, 1, SMALL, RENDER_TARGET)]), page, "render targets never take it");
+        assert_eq!(info(&[texture(16, 16, 1, SMALL, DEPTH_STENCIL)]), page, "nor depth buffers");
+        let msaa = AllocationInfo { size: MSAA, alignment: MSAA };
+        assert_eq!(info(&[texture(64, 64, 4, 0, RENDER_TARGET)]), msaa, "multi-sampled: 4 MiB");
+        assert_eq!(info(&[texture(64, 64, 4, PAGE, RENDER_TARGET)]), page, "small multi-sampled placement: a page");
+        assert_eq!(info(&[texture(1024, 1024, 4, PAGE, RENDER_TARGET)]), AllocationInfo { size: 16 << 20, alignment: MSAA }, "16 MiB: too large for it");
+        assert_eq!(info(&[texture(16, 16, 1, MSAA, 0)]), AllocationInfo { size: MSAA, alignment: MSAA }, "a larger alignment is kept");
+        assert_eq!(info(&[texture(16, 16, 1, 3 << 10, 0)]).size, u64::MAX, "not a power of two: refused");
+        assert_eq!(info(&[texture(0, 16, 1, 0, 0)]).size, u64::MAX, "no texels: refused");
+        assert_eq!(info(&[]), AllocationInfo { size: 0, alignment: 1 }, "none: nothing to align");
+    }
+
+    /// Several descriptions are laid out as the fields of a C structure: two small
+    /// page-aligned resources and a small 4 MiB-aligned one take 12 MiB with the
+    /// latter in the middle and 8 MiB otherwise, always at 4 MiB.
+    #[test]
+    fn several_resources_are_laid_out_as_a_structure() {
+        let (a, big) = (buffer(100), texture(64, 64, 4, 0, RENDER_TARGET));
+        let mb = |n: u64| AllocationInfo { size: n << 20, alignment: MSAA };
+        assert_eq!(info(&[a, big, a]), mb(12));
+        assert_eq!(info(&[big, a, a]), mb(8));
+        assert_eq!(info(&[a, a, big]), mb(8));
+        assert_eq!(info(&[a, texture(16, 16, 1, 3 << 10, 0)]).size, u64::MAX, "one refused: the whole refused");
+    }
+
+    fn desc1(d: ResourceDesc) -> ResourceDesc1 {
+        ResourceDesc1 {
+            dimension: d.dimension,
+            alignment: d.alignment,
+            width: d.width,
+            height: d.height,
+            depth_or_array_size: d.depth_or_array_size,
+            mip_levels: d.mip_levels,
+            format: d.format,
+            sample_count: d.sample_count,
+            sample_quality: d.sample_quality,
+            layout: d.layout,
+            flags: d.flags,
+            mip_region: [4, 4, 1],
+        }
+    }
+
+    /// The newer allocation infos give the same whole as the plain one and say where
+    /// each resource goes; the newest reads its descriptions at their 64-byte stride.
+    #[test]
+    fn allocation_infos_with_each_resource_tell_where_each_goes() {
+        let descs = [buffer(100), texture(64, 64, 4, 0, RENDER_TARGET), texture(16, 16, 1, SMALL, 0)];
+        let whole = AllocationInfo { size: 12 << 20, alignment: MSAA };
+        let want = [
+            AllocationInfo1 { offset: 0, alignment: PAGE, size: PAGE },
+            AllocationInfo1 { offset: MSAA, alignment: MSAA, size: MSAA },
+            AllocationInfo1 { offset: 2 * MSAA, alignment: SMALL, size: SMALL },
+        ];
+        let blank = AllocationInfo1 { offset: 1, alignment: 1, size: 1 };
+        let (mut out, mut each) = (AllocationInfo { size: 1, alignment: 1 }, [blank; 3]);
+        allocation_info1(&mut out, std::ptr::null(), 0, 3, descs.as_ptr(), each.as_mut_ptr());
+        assert_eq!((out, each), (whole, want));
+        let descs1 = descs.map(desc1);
+        (out, each) = (AllocationInfo { size: 1, alignment: 1 }, [blank; 3]);
+        allocation_info2(&mut out, std::ptr::null(), 1, 3, descs1.as_ptr(), each.as_mut_ptr());
+        assert_eq!((out, each), (whole, want), "same answer from the newer descriptions");
+        (out, each) = (AllocationInfo { size: 1, alignment: 1 }, [blank; 3]);
+        allocation_info2(&mut out, std::ptr::null(), 0, 3, descs1.as_ptr(), std::ptr::null_mut());
+        assert_eq!(out, whole, "each resource's info is optional");
+        let bad = [buffer(100), texture(16, 16, 1, 3 << 10, 0)].map(desc1);
+        allocation_info2(&mut out, std::ptr::null(), 0, 2, bad.as_ptr(), each.as_mut_ptr());
+        assert_eq!(out.size, u64::MAX);
+        assert_eq!(each[0], want[0]);
+        assert_eq!((each[1].offset, each[1].size), (u64::MAX, u64::MAX), "the refused one is told so");
+    }
+
+    struct Footprints {
+        layouts: Vec<PlacedFootprint>,
+        rows: Vec<u32>,
+        row_sizes: Vec<u64>,
+        total: u64,
+    }
+
+    fn footprints_of(d: &ResourceDesc, first: u32, count: u32, base: u64) -> Footprints {
+        let blank = PlacedFootprint { offset: 7, format: 7, width: 7, height: 7, depth: 7, row_pitch: 7 };
+        let n = count as usize;
+        let mut f = Footprints { layouts: vec![blank; n], rows: vec![7; n], row_sizes: vec![7; n], total: 7 };
+        copyable_footprints(std::ptr::null(), d, first, count, base, f.layouts.as_mut_ptr(), f.rows.as_mut_ptr(), f.row_sizes.as_mut_ptr(), &mut f.total);
+        f
+    }
+
+    /// Copyable footprints at the console's alignments: rows at a 256-byte pitch,
+    /// subresources at 256-byte multiples past the base, blocks whole, a total that
+    /// stops at the last row's end.
+    #[test]
+    fn copyable_footprints_use_the_consoles_alignments() {
+        let b = footprints_of(&buffer(1000), 0, 1, 16);
+        assert_eq!(b.layouts[0], PlacedFootprint { offset: 16, format: 0, width: 1000, height: 1, depth: 1, row_pitch: 1024 });
+        assert_eq!((b.rows[0], b.row_sizes[0], b.total), (1, 1000, 1000));
+        // 100x10 RGBA8, 3 mips: rows of 400, 200, 100 bytes.
+        let t = ResourceDesc { dimension: 3, width: 100, height: 10, mip_levels: 3, format: 28, ..buffer(0) };
+        let f = footprints_of(&t, 0, 3, 0);
+        let at = |offset, width, height, row_pitch| PlacedFootprint { offset, format: 28, width, height, depth: 1, row_pitch };
+        assert_eq!(f.layouts, [at(0, 100, 10, 512), at(5120, 50, 5, 256), at(6400, 25, 2, 256)]);
+        assert_eq!((f.rows, f.row_sizes), (vec![10, 5, 2], vec![400, 200, 100]));
+        assert_eq!(f.total, 6400 + 256 + 100, "a pitch per row but the last");
+        assert_eq!(f.layouts[1].offset % PLACEMENT, 0, "256-byte placement, not 512");
+        // BC1 10x10: 3x3 blocks of 8 bytes, the footprint in whole blocks.
+        let bc = footprints_of(&ResourceDesc { width: 10, format: 71, mip_levels: 1, ..t }, 0, 1, 0);
+        assert_eq!((bc.layouts[0].width, bc.layouts[0].height, bc.layouts[0].row_pitch), (12, 12, 256));
+        assert_eq!((bc.rows[0], bc.row_sizes[0], bc.total), (3, 24, 2 * 256 + 24));
+        // A volume: each slice its rows, slices one after another.
+        let v = footprints_of(&ResourceDesc { dimension: TEXTURE_3D, width: 64, height: 4, depth_or_array_size: 3, mip_levels: 1, format: 28, ..buffer(0) }, 0, 1, 0);
+        assert_eq!((v.layouts[0].depth, v.rows[0], v.total), (3, 4, 256 * 11 + 256));
+    }
+
+    /// Depth with stencil copies as two planes, each with all mips and slices; an array
+    /// slice or mip picks its subresource from the first asked for.
+    #[test]
+    fn copyable_footprints_split_depth_and_stencil_and_count_subresources() {
+        let ds = ResourceDesc { dimension: 3, width: 64, height: 64, depth_or_array_size: 2, mip_levels: 1, format: 45, ..buffer(0) };
+        let f = footprints_of(&ds, 0, 4, 0);
+        let formats: Vec<u32> = f.layouts.iter().map(|l| l.format).collect();
+        assert_eq!(formats, [R32_TYPELESS, R32_TYPELESS, R8_TYPELESS, R8_TYPELESS]);
+        assert_eq!(f.row_sizes, [256, 256, 64, 64]);
+        let d16 = footprints_of(&ResourceDesc { format: 118, ..ds }, 2, 1, 0);
+        assert_eq!((d16.layouts[0].format, d16.row_sizes[0]), (R8_TYPELESS, 64), "the console's 16-bit depth: its stencil plane");
+        assert_eq!(footprints_of(&ResourceDesc { format: 118, ..ds }, 0, 1, 0).row_sizes[0], 128, "and its 16-bit depth plane");
+        // Past the last subresource, or no description: everything all ones.
+        let past = footprints_of(&ResourceDesc { format: 28, ..ds }, 1, 2, 0);
+        assert_eq!((past.total, past.rows[0], past.layouts[1].offset), (u64::MAX, u32::MAX, u64::MAX));
+        let mut total = 0;
+        copyable_footprints(std::ptr::null(), std::ptr::null(), 0, 0, 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut total);
+        assert_eq!(total, u64::MAX);
+        // The newer description gives the same.
+        let mut total1 = 0;
+        copyable_footprints1(std::ptr::null(), &desc1(ds), 0, 4, 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut total1);
+        assert_eq!(total1, f.total);
     }
 
     /// The newer committed creation reads the newer description (the older one, then a
