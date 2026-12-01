@@ -16,6 +16,13 @@ use crate::iface::{MemError, Protection, SectionId};
 use crate::range_map::{Piece, RangeMap};
 use crate::span::{Addr, Backing, PAGE_64K, PhysSpan, Span};
 
+/// The byte span of a physical page number, if it fits in the address space.
+pub(crate) fn physical_page(number: u64) -> Option<PhysSpan> {
+    let start = number.checked_mul(PAGE_64K)?;
+    let end = start.checked_add(PAGE_64K)?;
+    Some(PhysSpan::new(Backing::Pages, Span::new(start, end)))
+}
+
 /// What one mapped range of addresses shows.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Mapping {
@@ -189,12 +196,8 @@ impl AddressSpace {
         if let Some(&gap) = self.reserved.gaps(span).first() {
             return Err(MemError::NotReserved(gap));
         }
-        if pages.iter().any(|&n| {
-            n.checked_mul(PAGE_64K)
-                .and_then(|o| o.checked_add(PAGE_64K))
-                .is_none()
-        }) {
-            return Err(MemError::NotReserved(span));
+        if let Some(&n) = pages.iter().find(|&&n| physical_page(n).is_none()) {
+            return Err(MemError::BadPage(n));
         }
         self.edit_views(span, |views| {
             for (i, &n) in pages.iter().enumerate() {
@@ -516,5 +519,18 @@ mod tests {
             a.map_pages(0x100 * P + 1, &[1], Protection::READ),
             Err(MemError::NotReserved(s(0x100 * P + 1, 0x100 * P + 1)))
         );
+    }
+
+    #[test]
+    fn physical_page_numbers_past_the_address_space_are_refused() {
+        let mut a = AddressSpace::new();
+        let at = 0x100 * PAGE_64K;
+        a.reserve(Span::new(at, at + PAGE_64K)).unwrap();
+        for page in [u64::MAX / PAGE_64K, u64::MAX] {
+            assert_eq!(
+                a.map_pages(at, &[page], Protection::READ_WRITE),
+                Err(MemError::BadPage(page))
+            );
+        }
     }
 }

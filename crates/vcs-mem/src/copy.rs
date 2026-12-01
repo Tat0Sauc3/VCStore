@@ -29,7 +29,7 @@ use crate::iface::{
     Attrs, Fence, KernelWrite, LockId, Mem, MemError, Protection, SectionId, Submission,
 };
 use crate::range_map::{Piece, RangeMap};
-use crate::span::{Addr, Backing, PAGE_64K, PhysSpan, Span};
+use crate::span::{Addr, Backing, PhysSpan, Span};
 
 /// The address a physical piece was reached through (for the copy in).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -357,14 +357,14 @@ impl<T: TitleMemory, C: CardMemory> Mem for AlwaysCopy<T, C> {
 
     fn pages_freed(&mut self, pages: &[u64]) -> Result<(), MemError> {
         for &n in pages {
-            let phys = PhysSpan::new(Backing::Pages, Span::new(n * PAGE_64K, (n + 1) * PAGE_64K));
+            let phys = crate::space::physical_page(n).ok_or(MemError::BadPage(n))?;
             if let Some(&(va, _)) = self.space.views_of(phys).first() {
                 // The console refuses to free a page still mapped.
                 return Err(MemError::Overlap(va));
             }
         }
         for &n in pages {
-            let phys = PhysSpan::new(Backing::Pages, Span::new(n * PAGE_64K, (n + 1) * PAGE_64K));
+            let phys = crate::space::physical_page(n).ok_or(MemError::BadPage(n))?;
             self.book.forget(phys);
             if let Some(m) = self.in_flight.get_mut(&Backing::Pages) {
                 m.remove(phys.span);
@@ -636,6 +636,7 @@ mod tests {
     use super::*;
     use crate::card::{DIGEST_START, digest, pattern};
     use crate::iface::{CpuCaching, GpuAccess, Label, UseHint};
+    use crate::span::PAGE_64K;
 
     const SEC: SectionId = 5;
 

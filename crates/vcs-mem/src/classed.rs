@@ -60,7 +60,7 @@ use crate::iface::{
 use crate::range_map::{Piece, RangeMap};
 use crate::ranges::{HOT_STREAK, Ranges, Seen};
 use crate::replay::Harness;
-use crate::space::AddressSpace;
+use crate::space::{AddressSpace, physical_page};
 use crate::span::{Addr, Backing, PAGE_64K, PhysSpan, Span};
 
 /// Settings of the mechanisms.
@@ -1230,13 +1230,13 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
 
     fn pages_freed(&mut self, pages: &[u64]) -> Result<(), MemError> {
         for &n in pages {
-            let phys = PhysSpan::new(Backing::Pages, Span::new(n * PAGE_64K, (n + 1) * PAGE_64K));
+            let phys = physical_page(n).ok_or(MemError::BadPage(n))?;
             if let Some(&(va, _)) = self.space.views_of(phys).first() {
                 return Err(MemError::Overlap(va));
             }
         }
         for &n in pages {
-            let phys = PhysSpan::new(Backing::Pages, Span::new(n * PAGE_64K, (n + 1) * PAGE_64K));
+            let phys = physical_page(n).ok_or(MemError::BadPage(n))?;
             self.ranges.forget(phys);
             if let Some(m) = self.in_flight.get_mut(&Backing::Pages) {
                 m.remove(phys.span);

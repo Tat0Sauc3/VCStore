@@ -279,6 +279,8 @@ pub enum MemError {
     BadLabel(Addr),
     /// Pages may only be mapped into a reserved range.
     NotReserved(Span),
+    /// A physical page number whose 64 KiB span is outside the address space.
+    BadPage(u64),
     /// The card side failed.
     Card(&'static str),
 }
@@ -297,6 +299,7 @@ impl fmt::Display for MemError {
             Self::UnknownToken(id) => write!(f, "unknown token {id}"),
             Self::BadLabel(at) => write!(f, "bad label at {at:#x}"),
             Self::NotReserved(s) => write!(f, "not reserved: {s:?}"),
+            Self::BadPage(page) => write!(f, "physical page {page} is outside the address space"),
             Self::Card(what) => write!(f, "card: {what}"),
         }
     }
