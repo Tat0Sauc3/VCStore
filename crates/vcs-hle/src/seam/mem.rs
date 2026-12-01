@@ -59,8 +59,16 @@ pub fn install_shared(mem: Arc<SharedMem>) -> Option<Arc<SharedMem>> {
 
 /// Takes the installed front away (tests, the end of a run). Calls already under way
 /// finish on it; `SharedMem::into_inner` gives the `mem` back once they have.
+///
+/// What was said while another call held the core waits in the front's journal until
+/// the next call; the holder does not apply it when it lets go. So the front applies
+/// what waits here, before it is handed back.
 pub fn uninstall() -> Option<Arc<SharedMem>> {
-    MEM.write().unwrap_or_else(PoisonError::into_inner).take()
+    let front = MEM.write().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(front) = &front {
+        front.with(|_| ());
+    }
+    front
 }
 
 /// Runs `f` on the installed [`Mem`], if there is one (after what was journaled).
@@ -615,6 +623,36 @@ pub(crate) mod testing {
 mod tests {
     use super::*;
     use vcs_mem::FakeAlwaysCopy;
+
+    #[test]
+    fn uninstall_applies_what_was_journaled_while_the_core_was_held() {
+        use std::sync::mpsc;
+        use testing::{Recorder, Told};
+        let _serial = testing::serial();
+        let recorder = Recorder::default();
+        install(Box::new(recorder.clone()));
+        // Another thread holds the core, as another call of the HLE would.
+        let front = shared().expect("installed");
+        let (held, is_held) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            front.with(|_| {
+                held.send(()).unwrap();
+                released.recv().unwrap();
+            });
+        });
+        is_held.recv().unwrap();
+        // Said while the core is held: it waits in the journal.
+        section_created(0x5EC7, 0x3_0000);
+        release.send(()).unwrap();
+        holder.join().unwrap();
+        uninstall();
+        assert!(
+            recorder.told().contains(&Told::Section(0x5EC7, 0x3_0000)),
+            "{:?}",
+            recorder.told()
+        );
+    }
 
     #[test]
     fn calls_reach_the_installed_mem_and_refusals_are_not_fatal() {
