@@ -23,18 +23,41 @@ const WM_END: u32 = WM_APP + 1;
 
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 
-extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+/// What a close message to our window does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Close {
+    /// The player (or another program) closed it while the title runs: the title ends as
+    /// when its own window is closed (suspended, the run's summaries logged, the process
+    /// ended), not under the title's live threads by the C runtime's exit.
+    EndTitle,
+    /// The title has ended ([`close`]): the window goes and the run returns.
+    Window,
+}
+
+const fn close_of(msg: u32) -> Option<Close> {
     match msg {
-        WM_MOUSEWHEEL => {
+        WM_CLOSE => Some(Close::EndTitle),
+        WM_END => Some(Close::Window),
+        _ => None,
+    }
+}
+
+extern "system" fn proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match (msg, close_of(msg)) {
+        (WM_MOUSEWHEEL, _) => {
             vcs_hle::seam::ui::push_settings_menu_wheel(((wparam.0 >> 16) & 0xffff) as u16 as i16);
             LRESULT(0)
         }
-        WM_CLOSE | WM_END => {
+        (_, Some(Close::EndTitle)) => {
+            vcs_hle::modules::lifecycle::close_requested("VCStore's window closed");
+            LRESULT(0)
+        }
+        (_, Some(Close::Window)) => {
             // SAFETY: our own window, on its thread.
             let _ = unsafe { DestroyWindow(hwnd) };
             LRESULT(0)
         }
-        WM_DESTROY => {
+        (WM_DESTROY, _) => {
             WINDOW.store(0, Ordering::Release);
             // SAFETY: ends this thread's message loop.
             unsafe { PostQuitMessage(0) };
@@ -106,5 +129,18 @@ pub fn close() {
     if hwnd != 0 {
         // SAFETY: a message to our own window; ignored if it is gone.
         let _ = unsafe { PostMessageW(Some(HWND(hwnd as *mut _)), WM_END, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn closing_our_window_ends_the_title_and_the_titles_end_closes_it() {
+        assert_eq!(close_of(WM_CLOSE), Some(Close::EndTitle));
+        assert_eq!(close_of(WM_END), Some(Close::Window));
+        assert_eq!(close_of(WM_DESTROY), None);
+        assert_eq!(close_of(WM_MOUSEWHEEL), None);
     }
 }
