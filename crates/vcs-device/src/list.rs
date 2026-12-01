@@ -809,10 +809,12 @@ extern "system" fn allocate_upload(this: This, size: u64, alignment: u64) -> *mu
 }
 
 /// Methods with nothing for the host to do: markers, events, hints, debug and
-/// performance state, depth bounds, sample masks, shading rates (not applied yet).
-const QUIET: [usize; 23] = [
+/// performance state, depth bounds, sample masks, shading rates (not applied yet; 0x3f0
+/// and 0x400 are the shading rate and its image, as `VIctory` infers them from the
+/// title's calls).
+const QUIET: [usize; 25] = [
     0x58, 0x100, 0x1b8, 0x1c0, 0x1c8, 0x1d0, 0x1d8, 0x1e0, 0x210, 0x218, 0x230, 0x258, 0x2a0, 0x300, 0x308, 0x310,
-    0x318, 0x328, 0x330, 0x338, 0x340, 0x348, 0x470,
+    0x318, 0x328, 0x330, 0x338, 0x340, 0x348, 0x3f0, 0x400, 0x470,
 ];
 
 const fn list_table() -> [*const (); 160] {
@@ -928,6 +930,15 @@ mod tests {
         let f = unsafe { *(*this.cast::<*const *const ()>()).add(offset / 8) };
         // SAFETY: the caller names the slot's signature.
         unsafe { std::mem::transmute_copy(&f) }
+    }
+
+    /// Shading rate and its image (0x3f0, 0x400 in the later list layout) set nothing the
+    /// host applies yet: answered quietly, not left unanswered.
+    #[test]
+    fn shading_rates_are_answered() {
+        for offset in [0x3f0, 0x400] {
+            assert_eq!(FUNCTIONS.0[offset / 8], object::ignore as *const (), "{offset:#x}");
+        }
     }
 
     fn calls_of(l: This) -> Vec<Call> {
