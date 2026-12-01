@@ -191,6 +191,10 @@ pub mod dxgi {
     pub const BC7_UNORM: u32 = 98;
     pub const BC7_UNORM_SRGB: u32 = 99;
     pub const B4G4R4A4_UNORM: u32 = 115;
+    /// The console's 16-bit depth with 8-bit stencil, and its depth and stencil views.
+    pub const D16_UNORM_S8_UINT: u32 = 118;
+    pub const R16_UNORM_X8_TYPELESS: u32 = 119;
+    pub const X16_TYPELESS_G8_UINT: u32 = 120;
 }
 
 /// How the GPU stores the typed host format `format`; `None` for typeless formats and
@@ -218,7 +222,7 @@ pub fn gpu_format(format: u32) -> Option<GpuFormat> {
         d::D32_FLOAT_S8X24_UINT | d::R32_FLOAT_X8X24_TYPELESS | d::D32_FLOAT | d::R32_FLOAT => {
             f(g::R32_FLOAT, X001)
         }
-        d::X32_TYPELESS_G8X24_UINT | d::X24_TYPELESS_G8_UINT => GpuFormat {
+        d::X32_TYPELESS_G8X24_UINT | d::X24_TYPELESS_G8_UINT | d::X16_TYPELESS_G8_UINT => GpuFormat {
             format: g::R8_UINT,
             swizzle: ZERO_X01,
             plane: 1,
@@ -244,7 +248,9 @@ pub fn gpu_format(format: u32) -> Option<GpuFormat> {
         d::R8G8_SNORM => f(g::RG8_SNORM, XY01),
         d::R8G8_SINT => f(g::RG8_SINT, XY01),
         d::R16_FLOAT => f(g::R16_FLOAT, X001),
-        d::D16_UNORM | d::R16_UNORM => f(g::R16_UNORM, X001),
+        d::D16_UNORM | d::R16_UNORM | d::D16_UNORM_S8_UINT | d::R16_UNORM_X8_TYPELESS => {
+            f(g::R16_UNORM, X001)
+        }
         d::R16_UINT => f(g::R16_UINT, X001),
         d::R16_SNORM => f(g::R16_SNORM, X001),
         d::R16_SINT => f(g::R16_SINT, X001),
@@ -493,5 +499,23 @@ mod tests {
             Some(1)
         );
         assert_eq!(gpu_format(27), None, "typeless");
+    }
+
+    /// The console's 16-bit depth with 8-bit stencil reads as the 24/8 one does: the
+    /// depth plane as its 16-bit data, the stencil plane as 8-bit integers.
+    #[test]
+    fn sixteen_bit_depth_with_stencil_has_both_planes() {
+        let depth = GpuFormat {
+            format: gpu::R16_UNORM,
+            swizzle: X001,
+            plane: 0,
+        };
+        assert_eq!(gpu_format(dxgi::D16_UNORM_S8_UINT), Some(depth));
+        assert_eq!(gpu_format(dxgi::R16_UNORM_X8_TYPELESS), Some(depth));
+        assert_eq!(
+            gpu_format(dxgi::X16_TYPELESS_G8_UINT),
+            gpu_format(dxgi::X24_TYPELESS_G8_UINT)
+        );
+        assert_eq!(gpu_format(dxgi::X16_TYPELESS_G8_UINT).map(|g| g.plane), Some(1));
     }
 }
