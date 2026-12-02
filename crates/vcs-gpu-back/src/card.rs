@@ -1073,6 +1073,21 @@ impl vcs_desc::d3d12::Resolve for CardResolve {
         if let Some(t) = self.textures.as_ref().and_then(|t| t(address)) {
             return Some(t);
         }
+        self.buffer(address)
+    }
+
+    /// The window buffer, past the title's textures: a buffer view of a texture's bytes
+    /// reads and writes the card's copy of title memory.
+    ///
+    /// The texture's host copy (`d3d12::fill`) stays coherent with writes through such a
+    /// view by the path of every unnamed write: `front` names the bytes a read-write
+    /// buffer view may reach (to the end of the resource holding its address: here the
+    /// texture), `mem` makes them class S and lands them in title memory in full after
+    /// the work's fence (never left on the card), and the change check sees the
+    /// texture's bytes differ there and fills the copy again (within one pass of its
+    /// worker, as for a CPU write). Not before a given submission, and not for a texture
+    /// also written through an image view (`written_on_card`: never filled again).
+    fn buffer(&self, address: u64) -> Option<(ID3D12Resource, vcs_desc::views::HostResource)> {
         let (buffer, start, bytes) = self.card.view_buffer(address)?;
         Some((buffer, vcs_desc::views::HostResource { address: start, bytes, texture: None }))
     }

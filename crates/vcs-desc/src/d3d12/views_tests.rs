@@ -346,6 +346,13 @@ impl Resolve for Resources {
             .find(|(_, h, len)| (h.address..h.address + len).contains(&address))
             .map(|(r, h, _)| (r.clone(), *h))
     }
+
+    fn buffer(&self, address: u64) -> Option<(ID3D12Resource, HostResource)> {
+        self.0
+            .iter()
+            .find(|(_, h, len)| h.texture.is_none() && (h.address..h.address + len).contains(&address))
+            .map(|(r, h, _)| (r.clone(), *h))
+    }
 }
 
 fn texture_resource() -> Resource {
@@ -492,6 +499,104 @@ fn a_buffer_view_written_by_the_title_path_is_read_on_the_card() {
         },
         4096,
     )]);
+    let mut host = D3d12Host::new(
+        &device,
+        PORTABLE_VIEWS,
+        64,
+        ViewMaker { resolve: resources },
+    )
+    .expect("heaps");
+    let layout = Layout::new(PORTABLE_VIEWS, Layout::DIRECT_DEFAULT).expect("layout");
+    let mut heap = DescHeap::new(layout, &mut host);
+    let mut title = FakeTitle::new();
+    title.map(VIEW_HEAP_AT..VIEW_HEAP_AT + 64 * 32);
+    let r = Resource {
+        address: BUFFER_AT,
+        dim: ResDim::Buffer,
+        width: 4096,
+        height: 1,
+        depth_or_array: 1,
+        mips: 1,
+        format: 0,
+        samples: 1,
+        tiling: 0,
+        stencil_offset: None,
+    };
+    let view = ViewDesc {
+        format: dxgi::R32_TYPELESS,
+        shape: Shape::Buffer(BufferRange {
+            first: 64,
+            count: 16,
+            stride: 0,
+            flags: BUFFER_RAW,
+        }),
+        ..ViewDesc::whole(&r)
+    };
+    title.write_words(VIEW_HEAP_AT, &encode::view_words(&r, &view).expect("words"));
+    let id = heap.register(TitleHeap {
+        base: VIEW_HEAP_AT,
+        slots: 64,
+    });
+    heap.check_at_submission(&mut title, &mut host);
+    let bound = heap
+        .table(id, VIEW_HEAP_AT, &[Usage::SrvRaw], Fence(1), &mut host)
+        .expect("table");
+    let (root, pipeline) = rig.pipeline(RAW);
+    rig.run(|l| {
+        // SAFETY: an open list; live objects.
+        unsafe {
+            l.SetDescriptorHeaps(&[Some(host.heap().clone())]);
+            l.SetComputeRootSignature(&root);
+            l.SetPipelineState(&pipeline);
+            l.SetComputeRootDescriptorTable(0, host.gpu(bound.first()));
+            l.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+            l.Dispatch(1, 1, 1);
+        }
+    });
+    let got = rig.read(&out, 64);
+    for i in 0..16u32 {
+        let at = 4 * i as usize;
+        let v = u32::from_le_bytes([got[at], got[at + 1], got[at + 2], got[at + 3]]);
+        assert_eq!(v, (64 + i) * 7, "word {i}");
+    }
+}
+
+/// A buffer view of memory a texture also holds (a title decompressing into a texture's
+/// bytes) is made in the buffer holding them, not refused as a buffer view of a texture.
+#[test]
+fn a_buffer_view_of_a_textures_memory_reads_the_buffer_holding_it() {
+    let Some((device, _one)) = device() else {
+        return;
+    };
+    let rig = Rig::new(&device);
+    let words: Vec<u8> = (0..1024u32).flat_map(|k| (k * 7).to_le_bytes()).collect();
+    let data = buffer(&device, 4096, D3D12_HEAP_TYPE_DEFAULT);
+    let src = upload(&device, &words);
+    // SAFETY: an open list; live buffers.
+    rig.run(|l| unsafe { l.CopyBufferRegion(&data, 0, &src, 0, 4096) });
+    let out = buffer(&device, 64, D3D12_HEAP_TYPE_DEFAULT);
+    // A texture holds the address first, as the title's textures do on the card.
+    let (tex, _) = texture(&rig);
+    let resources = Resources(vec![
+        (
+            tex,
+            HostResource {
+                address: BUFFER_AT,
+                bytes: 0,
+                texture: Some(dxgi::R8G8B8A8_UNORM),
+            },
+            4096,
+        ),
+        (
+        data.clone(),
+        HostResource {
+            address: BUFFER_AT,
+            bytes: 4096,
+            texture: None,
+        },
+        4096,
+        ),
+    ]);
     let mut host = D3d12Host::new(
         &device,
         PORTABLE_VIEWS,

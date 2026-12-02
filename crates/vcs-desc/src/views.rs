@@ -168,10 +168,15 @@ fn buffer(b: &BufferView, usage: Usage, r: &HostResource) -> Result<HostView, Ma
         .address
         .checked_sub(r.address)
         .ok_or(MakeError("buffer before its resource"))?;
-    let bytes = b.bytes();
-    if r.bytes != 0 && offset + bytes > r.bytes {
+    // A range past its resource's end is cut at the end: the console reads zeroes and
+    // drops writes past a buffer's range, as a host view does past its own. A title names
+    // more than the window holds (a range of "the rest of memory"); refused, the view read
+    // null and its in-range bytes were lost too.
+    if r.bytes != 0 && offset >= r.bytes {
         return Err(MakeError("buffer past its resource"));
     }
+    let room = if r.bytes == 0 { u64::MAX } else { r.bytes - offset };
+    let bytes = b.bytes().min(room);
     let mut v = empty(usage);
     match usage {
         Usage::Cbv => {
@@ -227,7 +232,7 @@ fn buffer(b: &BufferView, usage: Usage, r: &HostResource) -> Result<HostView, Ma
                 return Err(MakeError("buffer view not aligned to its elements"));
             }
             v.first_element = offset / element;
-            v.elements = b.records;
+            v.elements = b.records.min(u32::try_from(room / element).unwrap_or(u32::MAX));
         }
     }
     Ok(v)
@@ -463,6 +468,47 @@ mod tests {
             (h.usage, h.dim, h.first_mip, h.mips),
             (Usage::Uav, HostDim::Tex2d, 2, 1)
         );
+    }
+
+    /// A buffer view whose range runs past the host resource's end is cut at the end
+    /// (raw and typed), not refused; one starting past the end still is.
+    #[test]
+    fn a_buffer_view_past_its_resource_is_cut_at_the_end() {
+        let r = Resource {
+            address: 0x10_0000,
+            dim: ResDim::Buffer,
+            width: 8192,
+            height: 1,
+            depth_or_array: 1,
+            mips: 1,
+            format: 0,
+            samples: 1,
+            tiling: 0,
+            stencil_offset: None,
+        };
+        let raw = ViewDesc {
+            format: dxgi::R32_TYPELESS,
+            shape: Shape::Buffer(BufferRange { first: 16, count: 2000, stride: 0, flags: BUFFER_RAW }),
+            ..ViewDesc::whole(&r)
+        };
+        let typed = ViewDesc {
+            format: dxgi::R32_UINT,
+            shape: Shape::Buffer(BufferRange { first: 16, count: 2000, stride: 0, flags: 0 }),
+            ..ViewDesc::whole(&r)
+        };
+        // The host holds 4 KiB of it: from byte 64 on, 4,032 bytes, 1,008 words.
+        let host = HostResource { address: r.address, bytes: 4096, texture: None };
+        let made = |v: &ViewDesc, usage| {
+            let view = decode_view(encode::view_words(&r, v).expect("encoded")).expect("decoded");
+            host_view(&view, usage, &host)
+        };
+        let h = made(&raw, Usage::UavRaw).expect("a raw view cut at the end");
+        assert_eq!((h.first_element, h.elements), (16, 1008));
+        let h = made(&typed, Usage::Srv).expect("a typed view cut at the end");
+        assert_eq!((h.first_element, h.elements), (16, 1008));
+        let past = HostResource { bytes: 32, ..host };
+        let view = decode_view(encode::view_words(&r, &raw).expect("encoded")).expect("decoded");
+        assert!(host_view(&view, Usage::UavRaw, &past).is_err(), "a view starting past the end");
     }
 
     #[test]

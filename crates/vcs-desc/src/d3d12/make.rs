@@ -37,6 +37,13 @@ use crate::views::{HostDim, HostResource, HostSampler, HostView, host_sampler, h
 pub trait Resolve {
     /// The host resource holding `address`.
     fn resolve(&self, address: u64) -> Option<(ID3D12Resource, HostResource)>;
+    /// A buffer holding `address`, for a buffer view of memory a texture also holds: on
+    /// the console memory is memory, and a title reads or writes a texture's bytes through
+    /// a buffer view (a decompressor filling it, a copy shader); D3D12 makes no buffer view
+    /// of a texture. Default: [`Resolve::resolve`] when that is no texture.
+    fn buffer(&self, address: u64) -> Option<(ID3D12Resource, HostResource)> {
+        self.resolve(address).filter(|(_, info)| info.texture.is_none())
+    }
     /// See [`crate::Host::generation`].
     fn generation(&self, _view: &View) -> u32 {
         0
@@ -74,6 +81,13 @@ impl<R: Resolve> D3d12Maker for ViewMaker<R> {
             View::Image(i) => i.address,
         };
         let mut found = self.resolve.resolve(address);
+        // A buffer view of a texture's memory: the buffer that holds the same bytes.
+        if let View::Buffer(_) = view
+            && found.as_ref().is_some_and(|(_, info)| info.texture.is_some())
+            && let Some(b) = self.resolve.buffer(address)
+        {
+            found = Some(b);
+        }
         // An image whose address lies in title memory but in no texture: a texture of the
         // view's own description.
         if let View::Image(i) = view
