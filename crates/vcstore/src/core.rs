@@ -475,7 +475,7 @@ fn log_at_end() {
 static FPS: std::sync::OnceLock<Arc<vcs_gpu_back::pacing::Pacing<D3d12Host>>> = std::sync::OnceLock::new();
 
 /// The frame rate, from the time between presents: in the window's caption every second
-/// (the last second's average, and the run's 0.1 % and 0.001 % lows), in the log every
+/// (the last second's average, and the run's 1 % and 0.1 % lows), in the log every
 /// 5 s and at the end of the run. On a thread of its own: setting the caption waits on the
 /// title's thread (a short time-out at most).
 fn start_fps(pacing: Arc<vcs_gpu_back::pacing::Pacing<D3d12Host>>) {
@@ -491,8 +491,8 @@ fn start_fps(pacing: Arc<vcs_gpu_back::pacing::Pacing<D3d12Host>>) {
             let (Some(run), _) = pacing.fps(0) else { continue };
             let now = last.map_or(0.0, |f| f.average);
             vcs_hle::modules::lifecycle::show_status(&format!(
-                "{now:.1} fps · 0.1% low {:.1} · 0.001% low {:.1}",
-                run.low_0_1, run.low_0_001
+                "{now:.1} fps · 1% low {:.1} · 0.1% low {:.1}",
+                run.low_1, run.low_0_1
             ));
             if ticks.is_multiple_of(5) {
                 let (recent, n) = pacing.fps(five);
@@ -500,8 +500,8 @@ fn start_fps(pacing: Arc<vcs_gpu_back::pacing::Pacing<D3d12Host>>) {
                 tracing::info!(
                     last_5s = format_args!("{:.1}", recent.map_or(0.0, |f| f.average)),
                     average = format_args!("{:.1}", run.average),
+                    low_1 = format_args!("{:.1}", run.low_1),
                     low_0_1 = format_args!("{:.1}", run.low_0_1),
-                    low_0_001 = format_args!("{:.1}", run.low_0_001),
                     frames = run.frames,
                     "fps"
                 );
@@ -518,8 +518,8 @@ fn log_fps_at_end() {
     if let Some((Some(run), _)) = FPS.get().map(|p| p.fps(0)) {
         tracing::info!(
             average = format_args!("{:.1}", run.average),
+            low_1 = format_args!("{:.1}", run.low_1),
             low_0_1 = format_args!("{:.1}", run.low_0_1),
-            low_0_001 = format_args!("{:.1}", run.low_0_001),
             frames = run.frames,
             "fps over the run"
         );

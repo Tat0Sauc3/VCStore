@@ -1,7 +1,7 @@
 //! The frame rate of a run, from the time between one present and the next: the average
-//! and the "lows", the frame rate of the slowest 0.1 % and 0.001 % of frames (the frame
-//! times of those frames averaged), as frame-rate counters show them. A low over fewer
-//! frames than its share needs is the slowest frame alone.
+//! and the "lows", the frame rate of the slowest 1 % and 0.1 % of frames (the frame times
+//! of those frames averaged), as frame-rate counters show them. A low over fewer frames
+//! than its share needs is the slowest frame alone.
 
 use std::time::Duration;
 
@@ -19,10 +19,10 @@ pub struct Fps {
     pub frames: usize,
     /// Frames over the time they took, a second.
     pub average: f64,
+    /// The frame rate of the slowest 1 % of them.
+    pub low_1: f64,
     /// The frame rate of the slowest 0.1 % of them.
     pub low_0_1: f64,
-    /// The frame rate of the slowest 0.001 % of them.
-    pub low_0_001: f64,
 }
 
 impl FrameTimes {
@@ -68,8 +68,8 @@ fn fps(us: &[u32]) -> Option<Fps> {
     Some(Fps {
         frames: us.len(),
         average: rate(us),
+        low_1: low(0.01),
         low_0_1: low(0.001),
-        low_0_001: low(0.000_01),
     })
 }
 
@@ -79,6 +79,10 @@ mod tests {
 
     fn ms(v: u64) -> Duration {
         Duration::from_millis(v)
+    }
+
+    fn close(a: f64, b: f64) -> bool {
+        (a - b).abs() < 1e-9
     }
 
     #[test]
@@ -92,26 +96,30 @@ mod tests {
         t.add(ms(100));
         let f = t.fps(0).unwrap();
         assert_eq!(f.frames, 1000);
-        assert!((f.average - 1000.0 / 10.09).abs() < 1e-9, "{f:?}");
-        // The slowest 0.1 % of 1,000 frames is one frame: 100 ms, 10 fps.
-        assert!((f.low_0_1 - 10.0).abs() < 1e-9, "{f:?}");
-        assert!((f.low_0_001 - 10.0).abs() < 1e-9, "fewer frames than the share: the slowest");
-        // From a later frame on: only what came after.
+        assert!(close(f.average, 1000.0 / 10.09), "{f:?}");
+        // The slowest 1 % is 10 frames: 100 ms and nine of 10 ms, 190 ms.
+        assert!(close(f.low_1, 10.0 / 0.19), "{f:?}");
+        // The slowest 0.1 % is one frame: 100 ms, 10 fps.
+        assert!(close(f.low_0_1, 10.0), "{f:?}");
+        // From a later frame on: only what came after (fewer frames than a share: the
+        // slowest alone).
         let tail = t.fps(999).unwrap();
         assert_eq!(tail.frames, 1);
-        assert!((tail.average - 10.0).abs() < 1e-9);
+        assert!(close(tail.average, 10.0) && close(tail.low_1, 10.0) && close(tail.low_0_1, 10.0));
         assert!(t.fps(1000).is_none() && t.fps(5000).is_none());
     }
 
     #[test]
     fn a_low_averages_its_share_of_the_slowest_frames() {
         let mut t = FrameTimes::default();
-        // 2,000 frames: two of 50 ms, the rest 10 ms. 0.1 % of 2,000 is 2 frames.
+        // 2,000 frames: two of 50 ms, the rest 10 ms.
         for i in 0..2000 {
             t.add(ms(if i == 7 || i == 1500 { 50 } else { 10 }));
         }
         let f = t.fps(0).unwrap();
-        assert!((f.low_0_1 - 20.0).abs() < 1e-9, "{f:?}");
-        assert!((f.low_0_001 - 20.0).abs() < 1e-9, "the slowest frame alone");
+        // 1 % is 20 frames: two of 50 ms and 18 of 10 ms, 280 ms.
+        assert!(close(f.low_1, 20.0 / 0.28), "{f:?}");
+        // 0.1 % is 2 frames: both of 50 ms.
+        assert!(close(f.low_0_1, 20.0), "{f:?}");
     }
 }
