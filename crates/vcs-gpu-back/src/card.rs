@@ -696,7 +696,7 @@ impl CardSpace for CardShared {
         Self::place(&st, self.window, phys).map_or_else(|| (TILE - phys.span.start % TILE).min(phys.span.len()), |(_, n)| n)
     }
 
-    fn map_on(&self, queue: &ID3D12CommandQueue) {
+    fn map_on(&self, queue: &ID3D12CommandQueue, behind: &[(ID3D12Fence, u64)]) {
         let (pending, heaps, views) = {
             let mut st = lock(&self.state);
             if st.pending.is_empty() {
@@ -721,6 +721,16 @@ impl CardSpace for CardShared {
             let views: Vec<(u64, ID3D12Resource)> = st.views.iter().map(|(k, v)| (*k, v.buffer.clone())).collect();
             (p, st.heaps.clone(), views)
         };
+        // After every queue's work so far: tiles are not remapped under work that still
+        // uses them (D3D12 refuses it: debug layer error 1047, and the device may be
+        // removed).
+        for (fence, value) in behind {
+            // SAFETY: our queue and a fence of the host's.
+            if let Err(e) = unsafe { self.queue.Wait(fence, *value) } {
+                crate::removed::check("Wait(work before card mappings)", e.code().0);
+                tracing::error!(%e, "the card's mappings' wait for work in flight");
+            }
+        }
         let first = self.window.start / TILE;
         // The window buffer, then each view buffer over its part of the window: every
         // resource that shows an address tile is mapped alike.

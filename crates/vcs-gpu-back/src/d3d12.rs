@@ -98,8 +98,10 @@ pub trait CardSpace: Send + std::marker::Sync {
     fn contiguous(&self, phys: PhysSpan) -> u64 {
         phys.span.len()
     }
-    /// Makes the mapping changes since the last call before `queue` runs anything further.
-    fn map_on(&self, _queue: &ID3D12CommandQueue) {}
+    /// Makes the mapping changes since the last call before `queue` runs anything further,
+    /// and after the work of every queue in `behind` (its fence and the last value it was
+    /// asked to signal): a tile is never remapped under work still reading or writing it.
+    fn map_on(&self, _queue: &ID3D12CommandQueue, _behind: &[(ID3D12Fence, u64)]) {}
     /// Whether submission `seq` has writes to copy out.
     fn reads_back(&self, _seq: u64) -> bool {
         false
@@ -119,8 +121,8 @@ impl<T: CardSpace + ?Sized> CardSpace for Arc<T> {
     fn contiguous(&self, phys: PhysSpan) -> u64 {
         (**self).contiguous(phys)
     }
-    fn map_on(&self, queue: &ID3D12CommandQueue) {
-        (**self).map_on(queue);
+    fn map_on(&self, queue: &ID3D12CommandQueue, behind: &[(ID3D12Fence, u64)]) {
+        (**self).map_on(queue, behind);
     }
     fn reads_back(&self, seq: u64) -> bool {
         (**self).reads_back(seq)
@@ -1041,7 +1043,15 @@ impl Host for D3d12Host {
 
     fn card_map(&self, queue: HostQueueId) {
         if let Some(card) = read(&self.card).as_ref() {
-            card.map_on(&self.queue(queue).queue);
+            // Every queue's work so far, this one's included: the card's own queue
+            // remaps tiles, and D3D12 refuses a remap of tiles another queue's work in
+            // flight still uses (debug layer error 1047).
+            let behind: Vec<(ID3D12Fence, u64)> = read(&self.queues)
+                .iter()
+                .map(|q| (q.fence.clone(), *lock(&q.value)))
+                .filter(|&(_, v)| v > 0)
+                .collect();
+            card.map_on(&self.queue(queue).queue, &behind);
         }
     }
 

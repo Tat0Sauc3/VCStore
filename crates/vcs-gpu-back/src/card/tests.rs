@@ -557,3 +557,39 @@ fn device_a_descriptor_table_naming_title_memory_high_in_the_window_is_read() {
     assert_eq!(got, want);
     assert!(rig.errors().is_empty(), "{:#?}", rig.errors());
 }
+
+/// A tile remap waits for the work other queues have in flight (D3D12 refuses a remap of
+/// tiles that work still uses: debug layer error 1047, and it may remove the device):
+/// the card's mappings do not pass until a queue's pending fence value is reached. Made
+/// without the debug layer, which a test machine may lack.
+#[test]
+fn device_a_remap_waits_for_work_in_flight_on_other_queues() {
+    let Ok(v) = std::env::var("VCSTORE_TEST_DEVICE") else { return };
+    let device = create_device(v.eq_ignore_ascii_case("warp"), false).expect("a device");
+    let card = CardShared::new(&device, WINDOW).expect("the card side");
+    // SAFETY: plain object creation.
+    let (other, submitter): (ID3D12Fence, ID3D12CommandQueue) = unsafe {
+        (
+            device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("a fence"),
+            device
+                .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC { Type: D3D12_COMMAND_LIST_TYPE_DIRECT, ..Default::default() })
+                .expect("a queue"),
+        )
+    };
+    // A tile of the window unmapped: a change for the next submission.
+    lock(&card.state).pending.insert(WINDOW.start / TILE, None);
+    // Another queue's work, still in flight: its fence reaches 1 only when the CPU says.
+    card.map_on(&submitter, &[(other.clone(), 1)]);
+    let mapped = *lock(&card.value);
+    std::thread::sleep(Duration::from_millis(100));
+    // SAFETY: fences of ours.
+    assert!(unsafe { card.fence.GetCompletedValue() } < mapped, "tiles remapped under work still in flight");
+    // SAFETY: as above.
+    unsafe { other.Signal(1) }.expect("the other queue's work ends");
+    let end = std::time::Instant::now() + Duration::from_secs(5);
+    // SAFETY: as above.
+    while unsafe { card.fence.GetCompletedValue() } < mapped {
+        assert!(std::time::Instant::now() < end, "the mappings never passed after the work ended");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
