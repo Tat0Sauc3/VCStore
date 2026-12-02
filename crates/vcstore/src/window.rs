@@ -10,8 +10,9 @@
 //!
 //! The swap chain goes on that window ([`Screen`]): made at the first present after the
 //! title has made it (a present before then shows nothing), on the submitting thread. Its
-//! buffers keep the render size whatever the window's size; the system stretches them to
-//! the window, so resizing it needs nothing of ours.
+//! buffers are the window's client size, capped at the title's plane (`core`), and are
+//! made again after the window is resized; with `--size` they keep that size and the
+//! system stretches them to the window.
 
 /// The swap chain (`C`) on the title's window, made when the window exists.
 pub struct Screen<C> {

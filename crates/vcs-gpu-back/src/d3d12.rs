@@ -1370,6 +1370,10 @@ pub struct SwapChain {
     output: ID3D12Resource,
     waitable: HANDLE,
     tearing: bool,
+    /// The flags the chain was made with (`ResizeBuffers` takes them again).
+    flags: u32,
+    /// A fence of ours to wait for the queue before a resize, and its last value.
+    idle: Option<(HostFenceId, u64)>,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -1427,7 +1431,8 @@ impl SwapChain {
 
     /// A chain on `hwnd` presenting on `queue`, and its output texture. `hwnd` may be a
     /// window of another thread (the title's): the chain's buffers keep `width` x
-    /// `height` whatever the window's size, and are stretched to it.
+    /// `height` whatever the window's size, and are stretched to it, until
+    /// [`resize`](Self::resize).
     pub fn new(
         host: &D3d12Host,
         queue: HostQueueId,
@@ -1497,6 +1502,8 @@ impl SwapChain {
                 output,
                 waitable,
                 tearing,
+                flags: desc.Flags,
+                idle: None,
                 width,
                 height,
                 format,
@@ -1509,6 +1516,41 @@ impl SwapChain {
     #[must_use]
     pub fn output(&self) -> &ID3D12Resource {
         &self.output
+    }
+
+    /// The size of the chain's buffers (and of its output).
+    #[must_use]
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Makes the chain's buffers and its output `width` x `height`, once `queue` has
+    /// run everything up to now (a back buffer or the output still in use by the card
+    /// cannot be let go). Compositions render into the new output from now on.
+    pub fn resize(&mut self, host: &D3d12Host, queue: HostQueueId, width: u32, height: u32) -> Result<(), HostError> {
+        if (width, height) == (self.width, self.height) {
+            return Ok(());
+        }
+        let (fence, value) = match self.idle {
+            Some((f, v)) => (f, v + 1),
+            None => (host.create_fence(0)?, 1),
+        };
+        self.idle = Some((fence, value));
+        host.signal(queue, fence, value)?;
+        if !host.wait_cpu(&[(fence, value)], Duration::from_secs(10))? {
+            return Err(HostError::Failed("the presenting queue did not go idle", 0));
+        }
+        // SAFETY: the card is done with the chain's buffers, and none is held here.
+        unsafe {
+            self.chain
+                .ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(self.flags.cast_signed()))
+                .map_err(failed("ResizeBuffers"))?;
+        }
+        let output = texture(host.device(), width, height, self.format, D3D12_RESOURCE_STATE_RENDER_TARGET)?;
+        host.set_output(Some(output.clone()));
+        self.output = output;
+        (self.width, self.height) = (width, height);
+        Ok(())
     }
 
     /// Lets the chain go once its queue has run everything up to and after its last

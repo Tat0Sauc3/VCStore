@@ -508,6 +508,39 @@ fn device_captures_the_presented_image() {
     assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
 }
 
+/// A resized chain presents at its new size: its buffers, its output (which the host's
+/// compositions render into) and its captures all take it.
+#[test]
+fn device_resizes_the_chain_and_its_output() {
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW};
+    let Some(device) = device() else { return };
+    let host = Arc::new(D3d12Host::new(&device, false).expect("host"));
+    let q = host.create_queue(HostKind::Direct, crate::HostPriority::Normal).expect("queue");
+    // SAFETY: a plain window of a system class, destroyed at the end.
+    let hwnd = unsafe {
+        CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("STATIC"), windows::core::w!("vcs-gpu-back resize"), WS_OVERLAPPEDWINDOW, 0, 0, 64, 32, None, None, None, None)
+    }
+    .expect("window");
+    let mut chain = SwapChain::new(&host, q, hwnd, 64, 32, DXGI_FORMAT_R8G8B8A8_UNORM).expect("swap chain");
+    assert!(matches!(chain.present(&host, q, &[]), PresentOutcome::Shown { .. }));
+    chain.resize(&host, q, 128, 96).expect("resized");
+    assert_eq!(chain.size(), (128, 96));
+    // SAFETY: a resource of ours.
+    let d = unsafe { chain.output().GetDesc() };
+    assert_eq!((d.Width, d.Height), (128, 96));
+    assert!(host.output().is_some_and(|o| &o == chain.output()), "compositions render into the new output");
+    assert!(matches!(chain.present(&host, q, &[]), PresentOutcome::Shown { .. }));
+    chain.resize(&host, q, 128, 96).expect("the same size: nothing to do");
+    let r = chain.capture_now(&host, q).expect("capture");
+    assert_eq!((r.width, r.height), (128, 96));
+    chain.close(&host, q).expect("closes");
+    // SAFETY: our window.
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+    assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
+}
+
 /// A title render target, a depth buffer of a console-only format and an unordered-access
 /// volume get host copies under the title's numbers; a texture the card only reads and a
 /// buffer do not; a release takes the copy away.

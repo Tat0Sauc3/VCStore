@@ -105,8 +105,41 @@ struct Presenting {
     screen: Screen<SwapChain>,
     /// The frames to capture, until a chain takes them.
     sink: Option<Box<dyn CaptureSink>>,
-    /// The chain's buffers: the render size.
-    size: (u32, u32),
+    /// The chain's buffers: `--size`, or `None`: the window's client size, capped at
+    /// the title's plane's ([`chain_size`]).
+    size: Option<(u32, u32)>,
+}
+
+/// A size a chain can be made at (D3D12's texture limit), from any width and height.
+fn usable(w: u64, h: u64) -> Option<(u32, u32)> {
+    let ok = |n: u64| (64..=16384).contains(&n);
+    (ok(w) && ok(h)).then_some((w as u32, h as u32))
+}
+
+/// The size of the swap chain's buffers: the one asked for (`--size`), else the
+/// window's client size, capped at the title's plane's in each dimension (a 1080p
+/// window gets a 1080p chain, which DXGI shows without scaling, instead of a 4K one
+/// scaled down at every present; a window larger than the plane gets the plane's size,
+/// never more than the title draws). Without a window size, the plane's; without
+/// either, 1920x1080.
+fn chain_size(asked: Option<(u32, u32)>, plane: Option<(u64, u32)>, client: Option<(u32, u32)>) -> (u32, u32) {
+    let plane = plane.and_then(|(w, h)| usable(w, u64::from(h)));
+    let client = client.and_then(|(w, h)| usable(u64::from(w), u64::from(h)));
+    asked
+        .or(match (client, plane) {
+            (Some(c), Some(p)) => Some((c.0.min(p.0), c.1.min(p.1))),
+            (c, p) => c.or(p),
+        })
+        .unwrap_or((1920, 1080))
+}
+
+/// The client size of window `hwnd` (`None`: no window, or minimised to nothing).
+fn client_size(hwnd: isize) -> Option<(u32, u32)> {
+    let mut rect = windows::Win32::Foundation::RECT::default();
+    // SAFETY: a query of a window; a window gone since fails it.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetClientRect(HWND(hwnd as *mut _), &raw mut rect) }.ok()?;
+    let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
+    Some((u32::try_from(w).ok()?, u32::try_from(h).ok()?))
 }
 
 /// The presenter, shared so the chain can be closed (not dropped) at the end.
@@ -123,15 +156,35 @@ impl Presenter<D3d12Host> for SharedChain {
                 tracing::error!("closing the swap chain of the title's previous window: {e}");
             }
         }
+        let plane = planes.first().and_then(|p| host.resource(p.sub.resource)).map(|r| {
+            // SAFETY: a resource of the host's.
+            let d = unsafe { r.GetDesc() };
+            (d.Width, d.Height)
+        });
+        let wanted = |hwnd: isize| chain_size(*size, plane, client_size(hwnd));
         let made = screen.chain(window, |hwnd| {
-            let mut chain = SwapChain::new(host, queue, HWND(hwnd as *mut _), size.0, size.1, DXGI_FORMAT_R8G8B8A8_UNORM)?;
+            let (w, h) = wanted(hwnd);
+            let mut chain = SwapChain::new(host, queue, HWND(hwnd as *mut _), w, h, DXGI_FORMAT_R8G8B8A8_UNORM)?;
             chain.set_capture(sink.take());
             Ok::<_, vcs_gpu_back::HostError>(chain)
         });
-        match made {
-            Some(chain) => chain.present(host, queue, planes),
-            None => PresentOutcome::Skipped,
+        let Some(chain) = made else { return PresentOutcome::Skipped };
+        let shown = chain.present(host, queue, planes);
+        // The window was resized (or the plane changed): the chain follows from the
+        // next frame on, this one having been composed at the old size. `--size` stays,
+        // and a minimised window (no client area) keeps the chain as it is.
+        if let (None, Some(hwnd), PresentOutcome::Shown { .. }) = (*size, window, &shown)
+            && client_size(hwnd).is_some_and(|(w, h)| usable(u64::from(w), u64::from(h)).is_some())
+        {
+            let (w, h) = wanted(hwnd);
+            if (w, h) != chain.size() {
+                match chain.resize(host, queue, w, h) {
+                    Ok(()) => tracing::info!(width = w, height = h, "swap chain resized to the window"),
+                    Err(e) => tracing::warn!(%e, width = w, height = h, "swap chain not resized: kept at its size"),
+                }
+            }
         }
+        shown
     }
 }
 
@@ -716,6 +769,26 @@ mod tests {
     use vcs_gpu_back::{Host, HostKind, HostPriority};
     use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos};
 
+    /// Without `--size` the chain is the window's client size, capped at the title's
+    /// plane's in each dimension (a 1080p window gets no 4K chain to scale down; a
+    /// larger window never gets more than the title draws); `--size` wins; without a
+    /// usable window size, the plane's; without either, 1920x1080.
+    #[test]
+    fn the_chain_follows_the_window_capped_at_the_titles_plane_unless_asked() {
+        let (uhd, fhd) = (Some((3840, 2160)), Some((1920, 1080)));
+        assert_eq!(chain_size(None, uhd, fhd), (1920, 1080), "1080p window, 4K plane");
+        assert_eq!(chain_size(None, uhd, Some((5120, 2880))), (3840, 2160), "window larger than the plane");
+        assert_eq!(chain_size(None, uhd, Some((2560, 2880))), (2560, 2160), "capped in each dimension");
+        assert_eq!(chain_size(None, Some((1280, 720)), fhd), (1280, 720), "a small plane");
+        assert_eq!(chain_size(Some((1280, 720)), uhd, fhd), (1280, 720), "--size wins");
+        assert_eq!(chain_size(None, uhd, None), (3840, 2160), "no window size: the plane's");
+        assert_eq!(chain_size(None, uhd, Some((0, 0))), (3840, 2160), "no client area: the plane's");
+        assert_eq!(chain_size(None, None, Some((2560, 1440))), (2560, 1440), "no plane: the window's");
+        assert_eq!(chain_size(None, None, None), (1920, 1080));
+        assert_eq!(chain_size(None, Some((1, 1)), None), (1920, 1080));
+        assert_eq!(chain_size(None, Some((u64::from(u32::MAX) + 1, 2160)), None), (1920, 1080));
+    }
+
     /// `--series-s` reaches every crate that answers by the console: gpu-back's fills
     /// tile with the Series S pipes, as the HLE's layouts do; Series X again without it.
     #[test]
@@ -756,7 +829,7 @@ mod tests {
         let shared = Arc::new(Mutex::new(Presenting {
             screen: Screen::default(),
             sink: Some(Box::new(Keep(Arc::clone(&kept)))),
-            size: (64, 32),
+            size: Some((64, 32)),
         }));
         let mut presenter = SharedChain(Arc::clone(&shared));
         assert_eq!(vcs_hle::modules::lifecycle::title_window(), None, "no window of the title's yet");
