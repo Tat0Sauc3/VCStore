@@ -471,6 +471,61 @@ fn log_at_end() {
     }
 }
 
+/// The pacing [`log_fps_at_end`] reads.
+static FPS: std::sync::OnceLock<Arc<vcs_gpu_back::pacing::Pacing<D3d12Host>>> = std::sync::OnceLock::new();
+
+/// The frame rate, from the time between presents: in the window's caption every second
+/// (the last second's average, and the run's 0.1 % and 0.001 % lows), in the log every
+/// 5 s and at the end of the run. On a thread of its own: setting the caption waits on the
+/// title's thread (a short time-out at most).
+fn start_fps(pacing: Arc<vcs_gpu_back::pacing::Pacing<D3d12Host>>) {
+    let _ = FPS.set(Arc::clone(&pacing));
+    vcs_hle::modules::kernel::at_exit(log_fps_at_end);
+    let spawned = std::thread::Builder::new().name("vcstore-fps".into()).spawn(move || {
+        let (mut second, mut five, mut ticks) = (0usize, 0usize, 0u32);
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+            ticks += 1;
+            let (last, n) = pacing.fps(second);
+            second = n;
+            let (Some(run), _) = pacing.fps(0) else { continue };
+            let now = last.map_or(0.0, |f| f.average);
+            vcs_hle::modules::lifecycle::show_status(&format!(
+                "{now:.1} fps · 0.1% low {:.1} · 0.001% low {:.1}",
+                run.low_0_1, run.low_0_001
+            ));
+            if ticks.is_multiple_of(5) {
+                let (recent, n) = pacing.fps(five);
+                five = n;
+                tracing::info!(
+                    last_5s = format_args!("{:.1}", recent.map_or(0.0, |f| f.average)),
+                    average = format_args!("{:.1}", run.average),
+                    low_0_1 = format_args!("{:.1}", run.low_0_1),
+                    low_0_001 = format_args!("{:.1}", run.low_0_001),
+                    frames = run.frames,
+                    "fps"
+                );
+            }
+        }
+    });
+    if let Err(e) = spawned {
+        tracing::warn!(%e, "no frame-rate thread: no frame rate in the caption");
+    }
+}
+
+/// The run's frame rate, with its other summaries at the end.
+fn log_fps_at_end() {
+    if let Some((Some(run), _)) = FPS.get().map(|p| p.fps(0)) {
+        tracing::info!(
+            average = format_args!("{:.1}", run.average),
+            low_0_1 = format_args!("{:.1}", run.low_0_1),
+            low_0_001 = format_args!("{:.1}", run.low_0_001),
+            frames = run.frames,
+            "fps over the run"
+        );
+    }
+}
+
 /// `vcstore run` (module documentation).
 pub fn run(run: &Run, folder: &RunFolder) -> Result<u32> {
     vcs_hle::modules::lifecycle::wait_for_previous();
@@ -547,6 +602,7 @@ pub fn run(run: &Run, folder: &RunFolder) -> Result<u32> {
             }
         }
         let backend = g.backend.take().context("the back end")?;
+        start_fps(Arc::clone(backend.pacing()));
         let recorder = Recorder::new(Arc::clone(&g.host), plugged.encoder);
         let runner = Runner::new(Arc::new(recorder), backend, Arc::clone(&g.waits), vcs_graph::Config::default());
         frames = Some(FrameThread::spawn(
