@@ -20,8 +20,11 @@ pub struct ResourceInfo {
     /// range the card's commands name).
     pub span: Span,
     pub kind: ResKind,
-    /// Sub-resources (1 for a buffer).
+    /// D3D12 sub-resources in total, including every plane (1 for a buffer).
     pub subresources: u32,
+    /// Mip/slice sub-resources in each plane; equal to `subresources` for a single-plane
+    /// resource. Depth/stencil views use this as the stencil plane's sub-resource offset.
+    pub plane_subresources: u32,
     /// The console's compression data of a render or depth target, when it has some
     /// (written with the target's pixels, at places the commands do not name).
     pub metadata: Option<Span>,
@@ -73,12 +76,26 @@ impl FakeObjects {
     }
 
     pub fn resource(&self, id: u32, span: Span, kind: ResKind, subresources: u32) -> &Self {
+        self.resource_with_planes(id, span, kind, subresources, subresources)
+    }
+
+    /// Declare a resource whose `plane_subresources` entries repeat for each plane.
+    /// `subresources` is the total across all planes.
+    pub fn resource_with_planes(
+        &self,
+        id: u32,
+        span: Span,
+        kind: ResKind,
+        subresources: u32,
+        plane_subresources: u32,
+    ) -> &Self {
         write(&self.resources).insert(
             ResourceId(id),
             ResourceInfo {
                 span,
                 kind,
                 subresources,
+                plane_subresources,
                 metadata: None,
             },
         );

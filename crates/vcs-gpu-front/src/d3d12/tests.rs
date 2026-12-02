@@ -8,7 +8,9 @@ use vcs_gpu_back::d3d12::{buffer, create_device, texture};
 use vcs_gpu_back::{Host, HostKind, HostQueueId, ResKind};
 use vcs_graph::{ResourceId, Subresource};
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
-use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC};
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_SAMPLE_DESC,
+};
 
 use super::*;
 use crate::stream::{Scissor, Viewport};
@@ -42,9 +44,13 @@ fn sub_resources_name_their_mip_and_slice() {
 static ONE_AT_A_TIME: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn device() -> Option<(ID3D12Device, std::sync::MutexGuard<'static, ()>)> {
+    device_with_debug(true)
+}
+
+fn device_with_debug(debug: bool) -> Option<(ID3D12Device, std::sync::MutexGuard<'static, ()>)> {
     let v = std::env::var("VCSTORE_TEST_DEVICE").ok()?;
     let guard = ONE_AT_A_TIME.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let device = create_device(v.eq_ignore_ascii_case("warp"), true).expect("a device");
+    let device = create_device(v.eq_ignore_ascii_case("warp"), debug).expect("a device");
     if let Ok(q) = device.cast::<ID3D12InfoQueue>() {
         // SAFETY: the device's own message queue.
         unsafe { q.ClearStoredMessages() };
@@ -999,6 +1005,151 @@ fn clears_of_title_targets_are_recorded() {
             commands.record(&rig.host, r, &w, &[], &mut Vec::new()).expect("recorded");
         });
     }
+}
+
+/// A clear of both aspects of a depth/stencil target transitions both D3D12 planes before
+/// `ClearDepthStencilView`, under either barrier model.
+fn clear_depth_stencil_with_barriers(force_legacy: bool, debug: bool) {
+    use std::sync::Arc;
+
+    use crate::build;
+    use crate::encode::FrontEncoder;
+    use crate::objects::FakeObjects;
+    use crate::stream;
+    use vcs_gpu_back::fake::FakeBridge;
+    use vcs_gpu_back::resources::{TitleResourceDesc, TitleResources};
+    use vcs_gpu_back::{Backend, BackendConfig, Recorder};
+    use vcs_graph::fake::FakeMemory;
+    use vcs_graph::{Command, Config, Frame, Queue, Runner, State};
+    use vcs_mem::Span;
+
+    let Some((device, _one)) = device_with_debug(debug) else {
+        return;
+    };
+    let id = ResourceId(31);
+    let host = Arc::new(D3d12Host::new(&device, force_legacy).expect("host"));
+    host.created(
+        id,
+        &TitleResourceDesc {
+            dimension: 3,
+            width: 64,
+            height: 64,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: DXGI_FORMAT_D24_UNORM_S8_UINT.0 as u32,
+            sample_count: 1,
+            flags: 0x2,
+            layout: 0,
+            address: 0x10_0000,
+        },
+    )
+    .expect("depth/stencil resource");
+
+    let memory = buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory");
+    let encoder = FrontEncoder::new(D3d12Commands::new(Objects {
+        memory,
+        root: None,
+        pipeline: None,
+        binding: None,
+    }));
+    let stats = encoder.stats();
+    let waits = Arc::new(FakeMemory::default());
+    let backend = Backend::new(
+        Arc::clone(&host),
+        Arc::new(FakeBridge::new(Arc::clone(&waits))),
+        BackendConfig::default(),
+    );
+    let mut runner = Runner::new(
+        Arc::new(Recorder::new(Arc::clone(&host), encoder)),
+        backend,
+        waits,
+        Config {
+            workers: 2,
+            watchdog: Duration::from_secs(2),
+            hang: Some(Duration::from_secs(10)),
+            label_fence: false,
+        },
+    );
+    runner.declare(id, 2, State::COMMON);
+
+    let view = TargetView {
+        sub: Subresource::new(id.0, 0),
+        format: DXGI_FORMAT_D24_UNORM_S8_UINT.0 as u32,
+    };
+    let call = Call::ClearDepth {
+        view,
+        flags: stream::CLEAR_DEPTH | stream::CLEAR_STENCIL,
+        depth: 1.0,
+        stencil: 0,
+    };
+    let mut calls = Vec::new();
+    stream::put(&mut calls, &call);
+    let objects = FakeObjects::new();
+    objects.resource_with_planes(
+        id.0,
+        Span::new(0x10_0000, 0x10_1000),
+        ResKind::Texture,
+        2,
+        1,
+    );
+    let built = build::build(&calls, &objects);
+    let Command::Work { accesses, .. } = &built.list[0] else {
+        panic!("the depth/stencil clear is a work");
+    };
+    assert_eq!(
+        accesses,
+        &[
+            vcs_graph::Access::new(Subresource::new(id.0, 0), State::DEPTH_WRITE),
+            vcs_graph::Access::new(Subresource::new(id.0, 1), State::DEPTH_WRITE),
+        ]
+    );
+
+    let lists = [built.list];
+    let mut frame = Frame::new();
+    frame.execute(Queue::GRAPHICS, &lists);
+    let report = runner.run_frame(&frame);
+    assert!(report.stuck.is_none() && report.refused.is_none());
+    runner.queues_mut().flush_all();
+    let lander = runner.queues().lander();
+    assert!(
+        lander.wait_landed(lander.last(), Duration::from_secs(10)),
+        "the clear ran"
+    );
+    let counters = runner.queues().counters();
+    assert_eq!(
+        counters.errors,
+        0,
+        "{counters:?}: {:?}",
+        runner.queues().last_error()
+    );
+    assert_eq!(stats.counters().recorded, 1, "the DSV clear was recorded");
+    if debug {
+        assert!(
+            host.debug_errors().is_empty(),
+            "debug layer: {:#?}",
+            host.debug_errors()
+        );
+    }
+}
+
+#[test]
+fn device_clears_both_depth_stencil_planes_with_enhanced_barriers() {
+    clear_depth_stencil_with_barriers(false, true);
+}
+
+#[test]
+fn device_clears_both_depth_stencil_planes_with_legacy_barriers() {
+    clear_depth_stencil_with_barriers(true, true);
+}
+
+#[test]
+fn device_clears_both_depth_stencil_planes_with_enhanced_barriers_without_debug_layer() {
+    clear_depth_stencil_with_barriers(false, false);
+}
+
+#[test]
+fn device_clears_both_depth_stencil_planes_with_legacy_barriers_without_debug_layer() {
+    clear_depth_stencil_with_barriers(true, false);
 }
 
 /// A work as it reaches the encoder in a run: the title's calls written into a list's

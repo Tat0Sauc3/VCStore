@@ -547,13 +547,16 @@ fn make_castable(
     let size = size_of_resource(desc);
     let buffer = desc.dimension == BUFFER;
     let kind = if buffer { ResKind::Buffer } else { ResKind::Texture };
-    let subresources = if buffer {
-        1
-    } else {
-        u32::from(desc.mip_levels.max(1)) * if desc.dimension == 4 { 1 } else { u32::from(desc.depth_or_array_size.max(1)) }
+    let Some((subresources, plane_subresources)) = subresource_counts(desc) else {
+        return E_INVALIDARG;
     };
     let layer = crate::layer();
-    let id = layer.registry.add_resource(Span::new(address, address + size), kind, subresources);
+    let id = layer.registry.add_resource_with_planes(
+        Span::new(address, address + size),
+        kind,
+        subresources,
+        plane_subresources,
+    );
     layer.front.declare(Declared {
         resource: id,
         subresources,
@@ -581,6 +584,24 @@ fn make_castable(
         castable,
     });
     object::hand_out(RESOURCE, r, iid, &RESOURCE_IIDS, out)
+}
+
+/// Total D3D12 sub-resources and the count in each plane. A depth/stencil texture's planes
+/// each contain the same mip/slice range, and D3D12 numbers the stencil plane after depth.
+fn subresource_counts(desc: &ResourceDesc) -> Option<(u32, u32)> {
+    let buffer = desc.dimension == BUFFER;
+    let per_plane = if buffer {
+        1
+    } else {
+        let layers = if desc.dimension == TEXTURE_3D {
+            1
+        } else {
+            u32::from(desc.depth_or_array_size.max(1))
+        };
+        mip_count(desc).checked_mul(layers)?
+    };
+    let plane_count = if buffer { 1 } else { planes(desc.format).1 };
+    Some((per_plane.checked_mul(plane_count)?, per_plane))
 }
 
 /// Device method `CreateCommittedResource(heap properties, heap flags, desc, state, clear,
@@ -1434,6 +1455,24 @@ mod tests {
         let mut total1 = 0;
         copyable_footprints1(std::ptr::null(), &desc1(ds), 0, 4, 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), &mut total1);
         assert_eq!(total1, f.total);
+    }
+
+    #[test]
+    fn resource_subresource_counts_include_depth_stencil_planes() {
+        let color = ResourceDesc {
+            dimension: 3,
+            width: 64,
+            height: 64,
+            depth_or_array_size: 2,
+            mip_levels: 3,
+            format: 28,
+            ..buffer(0)
+        };
+        assert_eq!(subresource_counts(&color), Some((6, 6)));
+        let depth_stencil = ResourceDesc { format: 45, ..color };
+        assert_eq!(subresource_counts(&depth_stencil), Some((12, 6)));
+        let full_mips = ResourceDesc { mip_levels: 0, ..depth_stencil };
+        assert_eq!(subresource_counts(&full_mips), Some((28, 14)));
     }
 
     /// What the host was told.
