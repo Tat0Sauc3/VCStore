@@ -321,6 +321,8 @@ struct WithSignatures {
     device: ID3D12Device,
     console: std::collections::HashMap<SignatureId, crate::indirect::Signature>,
     host: crate::indirect::HostSignatures<ID3D12CommandSignature>,
+    /// Title memory as the CPU reads it: bytes from an address (none: unreadable).
+    cpu: Option<(u64, Vec<u8>)>,
 }
 
 impl HostObjects for WithSignatures {
@@ -341,6 +343,20 @@ impl HostObjects for WithSignatures {
     }
     fn table(&self, bind: Bind, slot: u32, handle: u64) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         self.objects.table(bind, slot, handle)
+    }
+    fn console_signature(&self, id: SignatureId) -> Option<crate::indirect::Signature> {
+        self.console.get(&id).cloned()
+    }
+    fn read_title(&self, addr: u64, out: &mut [u8]) -> bool {
+        let Some((at, bytes)) = &self.cpu else { return false };
+        let Some(from) = addr.checked_sub(*at).and_then(|o| usize::try_from(o).ok()) else { return false };
+        match bytes.get(from..from + out.len()) {
+            Some(b) => {
+                out.copy_from_slice(b);
+                true
+            }
+            None => false,
+        }
     }
 }
 
@@ -389,6 +405,7 @@ fn an_indirect_dispatch_runs_the_groups_its_record_names() {
         device: device.clone(),
         console: [(id, Signature { stride: 16, args: vec![Argument::DispatchX] })].into(),
         host: crate::indirect::HostSignatures::default(),
+        cpu: None,
     });
     let mut state = State::default();
     for c in [
@@ -408,6 +425,332 @@ fn an_indirect_dispatch_runs_the_groups_its_record_names() {
         let want = if i < 128 { i * 3 + 7 } else { 0 };
         assert_eq!(v, want, "word {i}: two groups of 64, no more");
     }
+}
+
+/// A mesh program of our own: group `x` of a dispatch fills the quarter-wide column `x`
+/// of the target (two triangles), its root signature empty.
+const MESH_MS: &str = r#"
+struct V { float4 p : SV_Position; };
+[RootSignature("RootFlags(0)")]
+[outputtopology("triangle")]
+[numthreads(1, 1, 1)]
+void main(uint3 g : SV_GroupID, out vertices V v[4], out indices uint3 t[2]) {
+    SetMeshOutputCounts(4, 2);
+    float l = -1.0 + g.x * 0.5;
+    float r = l + 0.5;
+    v[0].p = float4(l, -1, 0, 1);
+    v[1].p = float4(r, -1, 0, 1);
+    v[2].p = float4(l, 1, 0, 1);
+    v[3].p = float4(r, 1, 0, 1);
+    t[0] = uint3(0, 1, 2);
+    t[1] = uint3(1, 3, 2);
+}
+"#;
+const MESH_PS: &str = "float4 main() : SV_Target { return float4(0, 1, 0, 1); }";
+
+/// The PC shader compiler (`VCSTORE_PC_DXC`, else the newest Windows SDK's), for shader
+/// model 6.5 programs FXC cannot compile.
+fn dxc(src: &str, profile: &str) -> Option<Vec<u8>> {
+    let exe = match std::env::var_os("VCSTORE_PC_DXC") {
+        Some(p) => std::path::PathBuf::from(p),
+        None => vcs_shader::emit::validator::Validator::default_path()?.with_file_name("dxc.exe"),
+    };
+    if !exe.exists() {
+        return None;
+    }
+    let dir = std::env::temp_dir().join(format!("vcs-gpu-front-mesh-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).ok()?;
+    let (hlsl, out) = (dir.join(format!("{profile}.hlsl")), dir.join(format!("{profile}.dxil")));
+    std::fs::write(&hlsl, src).ok()?;
+    let status = std::process::Command::new(exe)
+        .args(["-nologo", "-T", profile, "-E", "main", "-Fo"])
+        .arg(&out)
+        .arg(&hlsl)
+        .status()
+        .ok()?;
+    assert!(status.success(), "dxc failed for {profile}");
+    std::fs::read(out).ok()
+}
+
+/// A stream subobject: its type, then its description, pointer-aligned.
+#[repr(C, align(8))]
+struct Sub<T>(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE, T);
+
+/// The pipeline-state stream of [`mesh_pipeline`].
+#[repr(C)]
+struct MeshStream {
+    root: Sub<*mut std::ffi::c_void>,
+    ms: Sub<D3D12_SHADER_BYTECODE>,
+    ps: Sub<D3D12_SHADER_BYTECODE>,
+    blend: Sub<D3D12_BLEND_DESC>,
+    mask: Sub<u32>,
+    raster: Sub<D3D12_RASTERIZER_DESC>,
+    depth: Sub<D3D12_DEPTH_STENCIL_DESC>,
+    targets: Sub<D3D12_RT_FORMAT_ARRAY>,
+    samples: Sub<DXGI_SAMPLE_DESC>,
+    topology: Sub<D3D12_PRIMITIVE_TOPOLOGY_TYPE>,
+}
+
+/// A mesh pipeline drawing [`MESH_MS`] in green into one RGBA8 target, with its root
+/// signature; `None` where the device has no mesh shaders or no compiler is found.
+fn mesh_pipeline(device: &ID3D12Device) -> Option<(ID3D12RootSignature, ID3D12PipelineState)> {
+    let mut o7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+    // SAFETY: a query into a struct of the size given.
+    let ok = unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS7,
+            std::ptr::from_mut(&mut o7).cast(),
+            size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS7>() as u32,
+        )
+    }
+    .is_ok();
+    if !ok || o7.MeshShaderTier == D3D12_MESH_SHADER_TIER_NOT_SUPPORTED {
+        eprintln!("no mesh shaders on this device; skipped");
+        return None;
+    }
+    let (Some(ms), Some(ps)) = (dxc(MESH_MS, "ms_6_5"), dxc(MESH_PS, "ps_6_5")) else {
+        eprintln!("no dxc.exe; skipped");
+        return None;
+    };
+    // SAFETY: the root signature the mesh program carries.
+    let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, &ms) }.expect("root");
+    let mut blend = D3D12_BLEND_DESC::default();
+    blend.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL.0 as u8;
+    let raster = D3D12_RASTERIZER_DESC {
+        FillMode: D3D12_FILL_MODE_SOLID,
+        CullMode: D3D12_CULL_MODE_NONE,
+        DepthClipEnable: true.into(),
+        ..Default::default()
+    };
+    let mut targets = D3D12_RT_FORMAT_ARRAY { NumRenderTargets: 1, ..Default::default() };
+    targets.RTFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    let mut stream = MeshStream {
+        root: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_ROOT_SIGNATURE, root.as_raw()),
+        ms: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_MS, bytecode(&ms)),
+        ps: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PS, bytecode(&ps)),
+        blend: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_BLEND, blend),
+        mask: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_MASK, u32::MAX),
+        raster: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RASTERIZER, raster),
+        depth: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_DEPTH_STENCIL, D3D12_DEPTH_STENCIL_DESC::default()),
+        targets: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_RENDER_TARGET_FORMATS, targets),
+        samples: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_SAMPLE_DESC, DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }),
+        topology: Sub(D3D12_PIPELINE_STATE_SUBOBJECT_TYPE_PRIMITIVE_TOPOLOGY, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE),
+    };
+    let desc = D3D12_PIPELINE_STATE_STREAM_DESC {
+        SizeInBytes: size_of::<MeshStream>(),
+        pPipelineStateSubobjectStream: std::ptr::from_mut(&mut stream).cast(),
+    };
+    let d2: ID3D12Device2 = device.cast().expect("device 2");
+    // SAFETY: the stream holds whole subobjects pointing at live data.
+    let pso: ID3D12PipelineState = unsafe { d2.CreatePipelineState(&raw const desc) }.expect("mesh pipeline");
+    Some((root, pso))
+}
+
+/// What [`mesh_rig`] gives a test: the rig, the title memory, the commands' maker, the
+/// target and its view, and the state of a mesh draw into it.
+struct MeshRig {
+    rig: Rig,
+    memory: ID3D12Resource,
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    rt: ID3D12Resource,
+    view: TargetView,
+    state: State,
+}
+
+/// The signature id of [`MeshRig`]'s title signature: one mesh dispatch, 12 bytes.
+const MESH_SIG: SignatureId = SignatureId(17);
+
+impl MeshRig {
+    fn commands(&self, mesh_stage: bool) -> D3d12Commands<WithSignatures> {
+        use crate::indirect::{Argument, Signature};
+        let binding = crate::binding::Binding { stages: vec![crate::binding::StageBinding::default()], mesh: mesh_stage, ..Default::default() };
+        D3d12Commands::new(WithSignatures {
+            objects: Objects {
+                memory: self.memory.clone(),
+                root: Some(self.root.clone()),
+                pipeline: Some(self.pso.clone()),
+                binding: Some(std::sync::Arc::new(binding)),
+            },
+            device: self.rig.device.clone(),
+            console: [(MESH_SIG, Signature { stride: 12, args: vec![Argument::DispatchMesh] })].into(),
+            host: crate::indirect::HostSignatures::new(true),
+            cpu: None,
+        })
+        .with_mesh(true)
+    }
+
+    /// Writes `words` into title memory on the card at `BASE + at` (the CPU never sees
+    /// them, as with records the card wrote).
+    fn put(&self, at: u64, words: &[u32]) {
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let upload = buffer(&self.rig.device, bytes.len() as u64, D3D12_HEAP_TYPE_UPLOAD).expect("upload");
+        // SAFETY: an upload buffer of that size, mapped for the write only.
+        unsafe {
+            let mut p = std::ptr::null_mut();
+            upload.Map(0, None, Some(&raw mut p)).expect("map");
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), p.cast::<u8>(), bytes.len());
+            upload.Unmap(0, None);
+        }
+        // SAFETY: an open list of ours.
+        self.rig.run(|r| unsafe { r.list.CopyBufferRegion(&self.memory, at, &upload, 0, bytes.len() as u64) });
+    }
+
+    /// Clears the target, records `works` with `c` (each must record), and returns which
+    /// of the target's four columns are green.
+    fn draw(&self, c: &D3d12Commands<WithSignatures>, works: &[Work]) -> [bool; 4] {
+        let clear = work(None, State::default(), Call::ClearTarget { view: self.view, color: [0.0; 4] });
+        self.rig.run(|r| c.record(&self.rig.host, r, &clear, &[], &mut Vec::new()).expect("cleared"));
+        self.rig.run(|r| {
+            for w in works {
+                c.record(&self.rig.host, r, w, &[], &mut Vec::new()).expect("recorded");
+            }
+        });
+        self.columns()
+    }
+
+    fn columns(&self) -> [bool; 4] {
+        let row = read_texture(&self.rig, &self.rt, 16, 16);
+        let px = |x: usize| &row[4 * x..4 * x + 4];
+        let col = |i: usize| {
+            let on = px(4 * i) == [0, 255, 0, 255];
+            assert!(on || px(4 * i) == [0, 0, 0, 0], "column {i}: {:?}", px(4 * i));
+            on
+        };
+        [col(0), col(1), col(2), col(3)]
+    }
+
+    fn indirect(&self, at: u64) -> Work {
+        work(Some(Bind::Graphics), self.state.clone(), Call::ExecuteIndirect { signature: MESH_SIG, max: 1, args: BASE + at, count: None })
+    }
+}
+
+/// A rig for mesh draws, `None` where the device has no mesh shaders or no compiler is
+/// found.
+fn mesh_rig() -> Option<(MeshRig, std::sync::MutexGuard<'static, ()>)> {
+    let (device, one) = device()?;
+    let (root, pso) = mesh_pipeline(&device)?;
+    let rig = Rig::new(device.clone());
+    let memory = buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory");
+    let rt = texture(&device, 16, 16, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_RENDER_TARGET).expect("rt");
+    rig.host.register(ResourceId(3), &rt, ResKind::Texture);
+    let view = TargetView { sub: Subresource::new(3, 0), format: DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32 };
+    let mut state = State::default();
+    for c in [
+        Call::SetPipeline(PipelineId(1)),
+        Call::SetTargets { colors: vec![view], depth: None },
+        Call::SetViewports(vec![Viewport { x: 0.0, y: 0.0, width: 16.0, height: 16.0, min_depth: 0.0, max_depth: 1.0 }]),
+        Call::SetScissors(vec![Scissor { left: 0, top: 0, right: 16, bottom: 16 }]),
+    ] {
+        state.apply(&c);
+    }
+    Some((MeshRig { rig, memory, root, pso, rt, view, state }, one))
+}
+
+/// An indirect mesh dispatch (`VCSTORE_MESH_INDIRECT`): the title's 12-byte mesh
+/// signature is made on the host, and its record, written on the card (the CPU never
+/// sees it), runs under the bound mesh pipeline as the normalise pass made it: X groups,
+/// Y and Z taken as 1 whatever they hold, nothing at all when X is past 65,535. Nothing
+/// hangs (each list is waited for), the debug layer says nothing, and the card counts
+/// the records it changed. The mesh signature under a pipeline with no mesh stage is
+/// refused.
+#[test]
+fn indirect_mesh_records_are_made_safe_on_the_card() {
+    let Some((m, _one)) = mesh_rig() else { return };
+    let c = m.commands(true);
+
+    // Two groups: the left half. (The pass, made now, reports the card's counts.)
+    m.put(0x100, &[2, 1, 1]);
+    assert_eq!(m.draw(&c, &[m.indirect(0x100)]), [true, true, false, false]);
+    let before = crate::indirect::mesh_clamps();
+
+    // Garbage in Y and Z: three groups all the same.
+    m.put(0x100, &[3, 0xdead_beef, 7]);
+    assert_eq!(m.draw(&c, &[m.indirect(0x100)]), [true, true, true, false], "Y and Z taken as 1");
+
+    // X past the host's limit: nothing runs.
+    m.put(0x100, &[70_000, 1, 1]);
+    assert_eq!(m.draw(&c, &[m.indirect(0x100)]), [false; 4], "X past 65,535 zeroed");
+
+    let after = crate::indirect::mesh_clamps();
+    assert_eq!((after.records - before.records, after.passes - before.passes), (2, 2));
+    if let (Some(a), Some(b)) = (after.x_zeroed, before.x_zeroed) {
+        assert_eq!(a - b, 1, "the card counted the X it zeroed");
+    }
+    if let (Some(a), Some(b)) = (after.yz_forced, before.yz_forced) {
+        assert_eq!(a - b, 1, "the card counted the Y and Z it forced");
+    }
+
+    // A mesh dispatch under a pipeline with no mesh stage.
+    let c = m.commands(false);
+    let mut refused = None;
+    m.rig.run(|r| refused = c.record(&m.rig.host, r, &m.indirect(0x100), &[], &mut Vec::new()).err());
+    assert_eq!(refused, Some(Skip::Unsupported("a mesh dispatch under a pipeline with no mesh stage")));
+}
+
+/// The indirect mesh executions of one segment whose records no work before them writes
+/// share one normalise pass, recorded before the first; each still reads its own
+/// records. Run through the encoder as the recorder runs a segment (`begin`, then each
+/// work with its index).
+#[test]
+fn a_segment_s_mesh_executions_share_one_pass() {
+    use vcs_gpu_back::Encoder as _;
+    let Some((m, _one)) = mesh_rig() else { return };
+    let e = crate::FrontEncoder::new(m.commands(true));
+    // One group, then two more groups past the limit (nothing), then two groups.
+    m.put(0x100, &[1, 5, 5, 70_000, 1, 1, 2, 1, 1]);
+    let clear = work(None, State::default(), Call::ClearTarget { view: m.view, color: [0.0; 4] });
+    m.rig.run(|r| e.commands().record(&m.rig.host, r, &clear, &[], &mut Vec::new()).expect("cleared"));
+    let segment = vcs_graph::SegmentId { submission: 1, position: 0, part: 0 };
+    let words: Vec<Vec<u32>> = [0x100, 0x10c, 0x118]
+        .iter()
+        .map(|&at| {
+            let w = m.indirect(at);
+            Work::words(&w.state, w.bind, &w.op, &w.memory)
+        })
+        .collect();
+    let encode_works: Vec<vcs_gpu_back::record::EncodeWork<'_>> = words
+        .iter()
+        .enumerate()
+        .map(|(index, words)| vcs_gpu_back::record::EncodeWork { segment, queue: vcs_graph::Queue::GRAPHICS, index, words, accesses: &[] })
+        .collect();
+    let before = crate::indirect::mesh_clamps();
+    m.rig.run(|r| {
+        let ahead: Vec<_> = encode_works
+            .iter()
+            .map(|w| vcs_gpu_back::Ahead::Work(vcs_gpu_back::record::EncodeWork { words: w.words, ..*w }))
+            .collect();
+        assert!(e.plans());
+        e.begin(&m.rig.host, r, &ahead);
+        for w in &encode_works {
+            e.encode(&m.rig.host, r, w, &mut vcs_gpu_back::MemUse::default());
+        }
+    });
+    let after = crate::indirect::mesh_clamps();
+    assert_eq!(e.counters().skipped, 0, "every execution recorded");
+    assert_eq!((after.records - before.records, after.passes - before.passes), (3, 1), "one pass for the three");
+    assert_eq!(m.columns(), [true, true, false, false], "the first's one group and the third's two");
+}
+
+/// A direct mesh dispatch draws its groups; the console's launch with fields of its own
+/// runs only as a plain launch of the mesh program, and one with a payload is refused
+/// with its reason.
+#[test]
+fn a_direct_mesh_dispatch_draws() {
+    let Some((m, _one)) = mesh_rig() else { return };
+    let c = m.commands(true);
+    let direct = |op| work(Some(Bind::Graphics), m.state.clone(), op);
+    assert_eq!(m.draw(&c, &[direct(Call::DispatchMesh { x: 3, y: 1, z: 1 })]), [true, true, true, false]);
+    let plain = Call::DispatchMeshX { x: 1, flags: 0, args: 0, payload: 0 };
+    assert_eq!(m.draw(&c, &[direct(plain)]), [true, false, false, false]);
+    let payload = direct(Call::DispatchMeshX { x: 1, flags: 0, args: 0, payload: BASE });
+    let mut refused = None;
+    m.rig.run(|r| refused = c.record(&m.rig.host, r, &payload, &[], &mut Vec::new()).err());
+    assert_eq!(refused, Some(Skip::Unsupported("a mesh launch with a payload")));
+    let off = m.commands(true).with_mesh(false);
+    let mut refused = None;
+    m.rig.run(|r| refused = off.record(&m.rig.host, r, &direct(Call::DispatchMesh { x: 1, y: 1, z: 1 }), &[], &mut Vec::new()).err());
+    assert_eq!(refused, Some(Skip::Unsupported("a mesh dispatch (VCSTORE_MESH_INDIRECT off)")));
 }
 
 const VS: &str = r#"
