@@ -23,6 +23,8 @@ type Open = Vec<(u64, Vec<(usize, usize)>)>;
 static RANGES: Mutex<Open> = Mutex::new(Vec::new());
 static ENDED: Condvar = Condvar::new();
 static NEXT: AtomicUsize = AtomicUsize::new(1);
+/// Changes begun so far, counted once each is in [`RANGES`] and [`OPEN`] ([`opened`]).
+static BEGUN: AtomicUsize = AtomicUsize::new(0);
 
 thread_local! {
     /// This thread is making a change: its own faults are not waited out.
@@ -41,6 +43,11 @@ impl Gap {
         let id = NEXT.fetch_add(1, Ordering::Relaxed) as u64;
         RANGES.lock().unwrap_or_else(PoisonError::into_inner).push((id, ranges));
         OPEN.fetch_add(1, Ordering::SeqCst);
+        // Counted once the change can be seen, before anything is unmapped: for a fault
+        // handler that reads the same [`opened`] before and after its looks, every change
+        // begun earlier was there for `wait_out` to see (or had ended with its pages
+        // back), and every later one unmaps after the handler asked the OS.
+        BEGUN.fetch_add(1, Ordering::SeqCst);
         MINE.set(MINE.get() + 1);
         Self(id)
     }
@@ -62,6 +69,12 @@ fn in_a_gap(ranges: &[(u64, Vec<(usize, usize)>)], at: usize) -> bool {
         .iter()
         .flat_map(|(_, r)| r)
         .any(|&(base, len)| (base..base + len).contains(&at))
+}
+
+/// How many changes have been opened so far (fault handler: whether one began while it
+/// looked).
+pub(super) fn opened() -> usize {
+    BEGUN.load(Ordering::SeqCst)
 }
 
 /// What the handler does with a fault at `at`.
