@@ -576,6 +576,8 @@ fn device_a_remap_waits_for_work_in_flight_on_other_queues() {
                 .expect("a queue"),
         )
     };
+    // However the test ends, the fence is signalled: no queue is left waiting on it.
+    let _release = Release(vec![other.clone()]);
     // A tile of the window the card's queue was told is mapped, unmapped: a change for
     // the next submission.
     {
@@ -612,6 +614,28 @@ fn fresh_mappings_go_at_once_and_unmappings_and_changes_wait() {
     assert_eq!(on_card, HashMap::from([(9, 7), (11, 5), (12, 3)]));
 }
 
+/// Runs its closure when dropped, a test's assertions failing or not.
+struct Finally<F: FnMut()>(F);
+
+impl<F: FnMut()> Drop for Finally<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
+/// Signals each fence to 1 when dropped (a test's assertions failing or not): a queue
+/// left waiting on a fence nobody signals hangs the process when the device goes.
+struct Release(Vec<ID3D12Fence>);
+
+impl Drop for Release {
+    fn drop(&mut self) {
+        for f in &self.0 {
+            // SAFETY: a fence of the test's.
+            let _ = unsafe { f.Signal(1) };
+        }
+    }
+}
+
 /// A queue made on `device` and a fence of its own at 0.
 fn queue_and_fence(device: &ID3D12Device) -> (ID3D12CommandQueue, ID3D12Fence) {
     // SAFETY: plain object creation.
@@ -646,14 +670,13 @@ fn device_a_fresh_mapping_does_not_wait_for_work_in_flight() {
     let device = create_device(v.eq_ignore_ascii_case("warp"), false).expect("a device");
     let card = CardShared::new(&device, WINDOW).expect("the card side");
     let (submitter, other) = queue_and_fence(&device);
+    let _release = Release(vec![other.clone()]);
     let va = WINDOW.start / TILE;
     card.show(&mut lock(&card.state), va, Key::Private(va));
     card.map_on(&submitter, &[(other.clone(), 1)], false);
     let mapped = *lock(&card.value);
     assert!(reaches(&card.fence, mapped, Duration::from_secs(5)), "a fresh mapping waited for work in flight");
     assert_eq!(card.counters().remaps_waited, 0);
-    // SAFETY: a fence of ours.
-    unsafe { other.Signal(1) }.expect("the other queue's work ends");
 }
 
 /// Every queue waits for the last mappings before running more, even with nothing of its
@@ -665,6 +688,7 @@ fn device_a_queue_with_nothing_to_map_waits_for_the_last_mappings() {
     let card = CardShared::new(&device, WINDOW).expect("the card side");
     let (submitter, other) = queue_and_fence(&device);
     let (third, third_fence) = queue_and_fence(&device);
+    let _release = Release(vec![other.clone()]);
     // An address tile that shows one tile changes to another, behind another queue's
     // work still in flight.
     let va = WINDOW.start / TILE;
@@ -697,6 +721,7 @@ fn device_a_dropped_tile_is_quarantined_until_its_unmapping_is_sent() {
     let device = create_device(v.eq_ignore_ascii_case("warp"), false).expect("a device");
     let card = CardShared::new(&device, WINDOW).expect("the card side");
     let (submitter, other) = queue_and_fence(&device);
+    let _release = Release(vec![other.clone()]);
     let (a, b) = (WINDOW.start / TILE, WINDOW.start / TILE + 1);
     card.show(&mut lock(&card.state), a, Key::Private(a));
     card.map_on(&submitter, &[], false);
@@ -709,8 +734,6 @@ fn device_a_dropped_tile_is_quarantined_until_its_unmapping_is_sent() {
     assert_ne!(new, old, "a dropped tile given out before its unmapping was sent");
     card.map_on(&submitter, &[(other.clone(), 1)], false);
     assert_eq!(lock(&card.state).free, vec![old], "free again once its unmapping is sent");
-    // SAFETY: a fence of ours.
-    unsafe { other.Signal(1) }.expect("the other queue's work ends");
 }
 
 /// A queue with a fence wait whose signal is not sent yet (a title fence the CPU or
@@ -726,6 +749,10 @@ fn device_a_remap_does_not_wait_past_a_fence_wait_not_met() {
     let a = host.create_queue(HostKind::Direct, HostPriority::Normal).expect("a queue");
     let b = host.create_queue(HostKind::Direct, HostPriority::Normal).expect("a queue");
     let title = host.create_fence(0).expect("a fence");
+    // However the test ends, the title's signal comes: `b` is not left waiting on it.
+    let _release = Finally(|| {
+        let _ = host.signal_cpu(title, 1);
+    });
     // Work on `b` ahead of the wait, then the wait, then work behind it.
     let run = |q: HostQueueId| {
         let list = host.close(host.open(HostKind::Direct).expect("a list")).expect("closed");
@@ -746,8 +773,9 @@ fn device_a_remap_does_not_wait_past_a_fence_wait_not_met() {
         reaches(&card.fence, mapped, Duration::from_secs(5)),
         "the mappings waited for work behind a fence wait not met"
     );
-    let c = card.counters();
-    assert_eq!((c.remaps_waited, c.remaps_bounded), (1, 1));
+    // `b`'s work ahead of the wait may be done already, so the batch may not have
+    // waited at all; it was bounded either way.
+    assert_eq!(card.counters().remaps_bounded, 1);
     // The title's signal, from the CPU: `b` goes on.
     host.signal_cpu(title, 1).expect("the signal");
     let end = Instant::now() + Duration::from_secs(5);

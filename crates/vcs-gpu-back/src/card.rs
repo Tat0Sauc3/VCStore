@@ -200,8 +200,8 @@ pub struct CardCounters {
     /// Mapping batches with unmappings or changes that waited on the card for the work
     /// queues had in flight (fresh mappings go at once).
     pub remaps_waited: u64,
-    /// Of those, the batches where a queue's work was waited for only up to a fence
-    /// wait not met yet (its signal may come after the mappings: waiting past it could
+    /// Mapping batches with unmappings or changes where a queue's work was waited for
+    /// only up to a fence wait not met yet (its signal may come after the mappings: waiting past it could
     /// hang every queue).
     pub remaps_bounded: u64,
 }
@@ -831,9 +831,9 @@ impl CardSpace for CardShared {
             }
             if waited {
                 self.remaps_waited.fetch_add(1, Ordering::Relaxed);
-                if bounded {
-                    self.remaps_bounded.fetch_add(1, Ordering::Relaxed);
-                }
+            }
+            if bounded {
+                self.remaps_bounded.fetch_add(1, Ordering::Relaxed);
             }
             update(&slow);
             signal(&mut v);
