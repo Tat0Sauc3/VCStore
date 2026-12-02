@@ -193,11 +193,15 @@ pub fn own_protection(at: u64) -> Option<u32> {
 }
 
 /// Gives `[at, at + len)` the protection `protect`; whether the OS did.
+#[track_caller]
 pub(super) fn protect(at: u64, len: u64, protect: u32) -> bool {
     let mut old = 0;
     // SAFETY: changes only the protection of pages of this process that `mem` was told
     // are the title's.
-    unsafe { VirtualProtect(at as *const c_void, len as usize, protect, &raw mut old) != 0 }
+    let done = unsafe { VirtualProtect(at as *const c_void, len as usize, protect, &raw mut old) != 0 };
+    let kind = if done { super::ring::Kind::Protect } else { super::ring::Kind::Refused };
+    super::ring::record(kind, at, len, protect, std::panic::Location::caller());
+    done
 }
 
 /// Pages of `va`, rounded out to whole pages.
@@ -245,7 +249,154 @@ pub struct WinGuards {
     pub refused_pages: u64,
 }
 
+/// Changes the entry of `page` from `now` (as seen once no opening was under way) to
+/// what `make` says of the entry then, by compare and swap: a fault handler's claim since
+/// is never overwritten; it is waited out and `make` asked again of what it left. `None`
+/// from `make`: nothing to change. The entry changed from and to.
+fn swap_from_seen(page: u64, mut now: Entry, mut make: impl FnMut(Entry) -> Option<Entry>) -> Option<(Entry, Entry)> {
+    loop {
+        let new = make(now)?;
+        #[cfg(test)]
+        hooks::before_swap(page);
+        if now == Entry::Free {
+            // No handler claims a page with no entry.
+            table::set(page, new);
+        } else if !table::replace(page, now, new) {
+            now = settled(page);
+            continue;
+        }
+        return Some((now, new));
+    }
+}
+
+/// After a run's protection changed: each page of `changed` whose entry is no longer what
+/// was noted was opened by a fault handler meanwhile, and gets its own protection back.
+/// A handler claims before it changes the protection, so if its change came before the
+/// run's (which then closed the page over it), its claim or what it left is seen here; if
+/// after, its own protection is the last word, as its entry says.
+fn reopen_opened(changed: &[(u64, Entry)]) {
+    for &(page, noted) in changed {
+        if table::get(page) == noted {
+            continue;
+        }
+        if let Entry::Open(own) = settled(page) {
+            protect(page, OS_PAGE, own);
+        }
+    }
+}
+
+/// Test hooks: a fault handler acting between two steps of ours.
+#[cfg(test)]
+pub(crate) mod hooks {
+    use std::cell::RefCell;
+
+    /// What runs before a swap.
+    pub(crate) type Hook = Box<dyn FnMut(u64)>;
+
+    thread_local! {
+        static BEFORE_SWAP: RefCell<Option<Hook>> = RefCell::new(None);
+    }
+
+    /// Runs `f` with the page before each compare and swap of an entry on this thread,
+    /// until `None`.
+    pub(crate) fn before_swap_do(f: Option<Hook>) {
+        BEFORE_SWAP.with(|h| *h.borrow_mut() = f);
+    }
+
+    pub(super) fn before_swap(page: u64) {
+        let taken = BEFORE_SWAP.with(|h| h.borrow_mut().take());
+        if let Some(mut f) = taken {
+            f(page);
+            BEFORE_SWAP.with(|h| {
+                let mut h = h.borrow_mut();
+                if h.is_none() {
+                    *h = Some(f);
+                }
+            });
+        }
+    }
+}
+
 impl WinGuards {
+    /// [`Guards::set_guard`], with `between` run after the table is told and before the
+    /// OS's protection changes (for tests: a fault handler opening a page there).
+    ///
+    /// A fault handler opens a read-only guard with no lock: it claims the entry
+    /// (`ReadOnly` to `Opening`), gives the page its own protection, then notes it `Open`.
+    /// Two rules keep a guard put on or lifted here from undoing that:
+    /// - **An entry is only changed from what it was seen to be** (compare and swap, after
+    ///   any opening under way has ended). Writing it plainly could overwrite a handler's
+    ///   `Opening`; the handler would then note `Open` over whatever came next.
+    /// - **After the protection changes, each page changed is looked at again**: one whose
+    ///   entry is no longer the guard put here was opened by a handler meanwhile, and its
+    ///   own protection is given back. A handler's claim comes before its protection
+    ///   change, so if that change came before this one (which then closed the page over
+    ///   it), the claim is seen here, waited out, and the page reopened; if it came after,
+    ///   the handler's own protection is the last word, as its entry says.
+    pub(crate) fn set_guard_between(&mut self, va: Span, guard: Guard, between: &mut dyn FnMut()) {
+        self.guard_calls += 1;
+        let mut runs = Runs::default();
+        let mut asked = Asked::default();
+        let mut opened = Vec::new();
+        // Pages guarded here whose protection changes, with the entry noted: looked at again
+        // once it has.
+        let mut changed: Vec<(u64, Entry)> = Vec::new();
+        let mut head = true;
+        for page in pages(va) {
+            let now = settled(page);
+            let mut own = None;
+            let swapped = swap_from_seen(page, now, |e| {
+                own = match e.own() {
+                    Some(own) => Some(own),
+                    // Nothing of ours there: nothing to lift.
+                    None if guard == Guard::Open => None,
+                    // Never seen: its protection now is its own.
+                    None => asked.at(page),
+                };
+                // A lift notes the page open after the protection changes (below).
+                if guard == Guard::Open {
+                    return None;
+                }
+                // Noted before the protection changes, so a fault right after it is known
+                // as ours.
+                own.map(|o| entry(o, guard, head))
+            });
+            let Some(own) = own else { continue };
+            let seen = swapped.map_or(now, |(seen, _)| seen);
+            let want = guarded(own, guard);
+            if guard == Guard::Open {
+                // Back to its own protection first, then noted open: a fault in between
+                // finds the guard and opens the page itself.
+                opened.push((page, own));
+            } else {
+                head = false;
+            }
+            if on_page(seen) != Some(want) {
+                runs.push(page, want);
+                if let Some((_, noted)) = swapped {
+                    changed.push((page, noted));
+                }
+            }
+        }
+        between();
+        self.refused_pages += runs.apply();
+        reopen_opened(&changed);
+        for (page, own) in opened {
+            // Noted open unless a handler is opening it (it notes it open itself) or has.
+            loop {
+                match table::get(page) {
+                    Entry::Opening(_) => std::thread::yield_now(),
+                    e @ (Entry::ReadOnly { .. } | Entry::NoAccess(_)) => {
+                        if table::replace(page, e, Entry::Open(own)) {
+                            break;
+                        }
+                    }
+                    Entry::Free | Entry::Open(_) => break,
+                }
+            }
+        }
+    }
+
     #[must_use]
     pub fn new() -> Self {
         super::handler::install();
@@ -255,42 +406,7 @@ impl WinGuards {
 
 impl Guards for WinGuards {
     fn set_guard(&mut self, va: Span, guard: Guard) {
-        self.guard_calls += 1;
-        let mut runs = Runs::default();
-        let mut asked = Asked::default();
-        let mut opened = Vec::new();
-        let mut head = true;
-        for page in pages(va) {
-            let now = settled(page);
-            let own = match now.own() {
-                Some(own) => own,
-                // Nothing of ours there: nothing to lift.
-                None if guard == Guard::Open => continue,
-                // Never seen: its protection now is its own.
-                None => match asked.at(page) {
-                    Some(own) => own,
-                    None => continue,
-                },
-            };
-            let want = guarded(own, guard);
-            if guard == Guard::Open {
-                // Back to its own protection first, then noted open: a fault in between
-                // finds the guard and opens the page itself.
-                opened.push((page, own));
-            } else {
-                // Noted before the protection changes, so a fault right after it is known
-                // as ours.
-                table::set(page, entry(own, guard, head));
-                head = false;
-            }
-            if on_page(now) != Some(want) {
-                runs.push(page, want);
-            }
-        }
-        self.refused_pages += runs.apply();
-        for (page, own) in opened {
-            table::set(page, Entry::Open(own));
-        }
+        self.set_guard_between(va, guard, &mut || {});
     }
 
     fn forget(&mut self, va: Span) {
@@ -370,29 +486,35 @@ pub fn title_protected(at: u64, len: u64) {
     let Some(va) = Span::at(at, len) else { return };
     let mut runs = Runs::default();
     let mut asked = Asked::default();
+    let mut changed: Vec<(u64, Entry)> = Vec::new();
     for page in pages(va) {
         let now = settled(page);
         if now == Entry::Free {
             continue;
         }
-        let Some(own) = asked.at(page) else {
-            table::set(page, Entry::Free);
-            continue;
+        let own = asked.at(page);
+        // From the entry seen, as `set_guard` does: a fault handler's claim since is
+        // waited out, never overwritten.
+        let swapped = swap_from_seen(page, now, |e| {
+            let Some(own) = own else { return (e != Entry::Free).then_some(Entry::Free) };
+            match e {
+                Entry::Open(_) => Some(Entry::Open(own)),
+                Entry::ReadOnly { head, .. } => Some(Entry::ReadOnly { own, head }),
+                Entry::NoAccess(_) => Some(Entry::NoAccess(own)),
+                Entry::Free | Entry::Opening(_) => None,
+            }
+        });
+        let Some((_, noted)) = swapped else { continue };
+        let want = match noted {
+            Entry::ReadOnly { own, .. } => guarded(own, Guard::ReadOnly),
+            Entry::NoAccess(own) => guarded(own, Guard::NoAccess),
+            _ => continue,
         };
-        match now {
-            Entry::Open(_) => table::set(page, Entry::Open(own)),
-            Entry::ReadOnly { head, .. } => {
-                table::set(page, Entry::ReadOnly { own, head });
-                runs.push(page, guarded(own, Guard::ReadOnly));
-            }
-            Entry::NoAccess(_) => {
-                table::set(page, Entry::NoAccess(own));
-                runs.push(page, guarded(own, Guard::NoAccess));
-            }
-            Entry::Free | Entry::Opening(_) => {}
-        }
+        runs.push(page, want);
+        changed.push((page, noted));
     }
     runs.apply();
+    reopen_opened(&changed);
 }
 
 #[cfg(test)]
@@ -454,6 +576,186 @@ mod tests {
 
     fn now(at: u64) -> u32 {
         protection_now(at).unwrap()
+    }
+
+    /// A fault handler's opening as the handler does it: claim, own protection, noted open.
+    fn handler_opens(page: u64) -> bool {
+        let Entry::ReadOnly { own, head } = table::get(page) else { return false };
+        if !table::replace(page, Entry::ReadOnly { own, head }, Entry::Opening(own)) {
+            return false;
+        }
+        protect(page, PAGE, own);
+        table::set(page, Entry::Open(own));
+        true
+    }
+
+    /// A handler opens a page after the guard is noted in the table and before the run's
+    /// protection changes (a boot caught it: table open, OS read-only, the title's next
+    /// write passed on). The page is looked at again and given its own protection back.
+    #[test]
+    fn a_page_a_handler_opens_before_the_run_is_protected_stays_open() {
+        let mut os = WinGuards::default();
+        let base = alloc(BLOCK);
+        let block = Span::new(base, base + BLOCK);
+        let target = base + 13 * PAGE;
+        let mut opened = false;
+        os.set_guard_between(block, Guard::ReadOnly, &mut || opened = handler_opens(target));
+        assert!(opened, "the handler claimed the guard noted in the table");
+        assert_eq!(table::get(target), Entry::Open(PAGE_READWRITE));
+        assert_eq!(now(target), PAGE_READWRITE, "the run did not close it again");
+        assert_eq!(now(target - PAGE), PAGE_READONLY, "the rest of the run is guarded");
+        os.set_guard(block, Guard::Open);
+        free(&mut os, base, BLOCK);
+    }
+
+    /// The entry changes between our look and our swap (a handler opens the page there):
+    /// the swap fails, the entry is looked at again and the change made from what the
+    /// handler left, not over it.
+    #[test]
+    fn a_swap_that_finds_a_handler_s_opening_is_made_again_from_what_it_left() {
+        let mut os = WinGuards::default();
+        let base = alloc(BLOCK);
+        let block = Span::new(base, base + BLOCK);
+        os.set_guard(block, Guard::ReadOnly);
+        // The title protects a page (read-write, as it was); a handler opens it between our
+        // look at its entry and our swap.
+        assert!(protect(base, PAGE, PAGE_READWRITE));
+        hooks::before_swap_do(Some(Box::new(|page| {
+            let _ = handler_opens(page);
+        })));
+        title_protected(base, PAGE);
+        hooks::before_swap_do(None);
+        assert_eq!(table::get(base), Entry::Open(PAGE_READWRITE), "the handler's opening kept");
+        assert_eq!(now(base), PAGE_READWRITE);
+        // The same in a guard put on again: the handler opens a page between our look and
+        // our swap. Written plainly, the entry said guarded over an open page (the OS
+        // read-write, its writes unseen); swapped from what was seen, the guard goes back
+        // on from the open entry, on the OS too.
+        os.set_guard(block, Guard::ReadOnly);
+        let target = base + 4 * PAGE;
+        hooks::before_swap_do(Some(Box::new(move |page| {
+            if page == target {
+                let _ = handler_opens(page);
+            }
+        })));
+        os.set_guard(block, Guard::ReadOnly);
+        hooks::before_swap_do(None);
+        assert_eq!(table::get(target), Entry::ReadOnly { own: PAGE_READWRITE, head: false });
+        assert_eq!(now(target), PAGE_READONLY, "the table and the OS agree");
+        os.set_guard(block, Guard::Open);
+        free(&mut os, base, BLOCK);
+    }
+
+    /// The look after the run's protection finds a handler still opening the page: it
+    /// waits for the handler, then gives the page its own protection.
+    #[test]
+    fn the_look_after_the_run_waits_for_an_opening_under_way() {
+        let mut os = WinGuards::default();
+        let base = alloc(BLOCK);
+        let block = Span::new(base, base + BLOCK);
+        let target = base + 7 * PAGE;
+        let mut handler = None;
+        os.set_guard_between(block, Guard::ReadOnly, &mut || {
+            let Entry::ReadOnly { own, head } = table::get(target) else { panic!("guarded") };
+            assert!(table::replace(target, Entry::ReadOnly { own, head }, Entry::Opening(own)));
+            // The handler gives the page its own protection now and notes it open later.
+            protect(target, PAGE, own);
+            handler = Some(std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                table::set(target, Entry::Open(own));
+            }));
+        });
+        handler.expect("claimed").join().expect("the handler");
+        assert_eq!(table::get(target), Entry::Open(PAGE_READWRITE));
+        assert_eq!(now(target), PAGE_READWRITE, "reopened after the run closed it");
+        os.set_guard(block, Guard::Open);
+        free(&mut os, base, BLOCK);
+    }
+
+    /// The real fault handler against our guards: a thread writes 16 pages without end
+    /// while another puts guards on and lifts them and protects pages as the title would.
+    /// No fault is passed on (one would end the test process), and in the end the table
+    /// and the OS say the same of every page.
+    #[test]
+    fn writes_through_the_handler_keep_the_table_and_the_os_in_step() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        // The handler and its sink are the process's: one faulting test at a time.
+        let _one = crate::win::tests::faulting();
+        super::super::handler::install();
+        let mut os = WinGuards::default();
+        let base = alloc(BLOCK);
+        let block = Span::new(base, base + BLOCK);
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut i = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    let at = base + (i % 16) * PAGE + 8 * (i % 64);
+                    // SAFETY: a committed page of the test's; guarded pages fault into the
+                    // handler, which opens them.
+                    unsafe { std::ptr::write_volatile(at as *mut u64, i) };
+                    i += 1;
+                }
+                i
+            })
+        };
+        for round in 0..3000u64 {
+            os.set_guard(block, Guard::ReadOnly);
+            let page = base + (round % 16) * PAGE;
+            // The title's own protection call, then the HLE's word to the table.
+            protect(page, PAGE, PAGE_READWRITE);
+            title_protected(page, PAGE);
+            os.set_guard(block, if round % 3 == 0 { Guard::ReadOnly } else { Guard::Open });
+        }
+        stop.store(true, Ordering::Relaxed);
+        let writes = writer.join().expect("the writer");
+        assert!(writes > 1000, "{writes} writes");
+        for k in 0..16 {
+            let page = base + k * PAGE;
+            let os_says = now(page);
+            match table::get(page) {
+                Entry::Open(own) => assert_eq!(os_says, own, "page {k}"),
+                Entry::ReadOnly { own, .. } => assert_eq!(os_says, without_write(own), "page {k}"),
+                e => panic!("page {k}: {e:?}"),
+            }
+        }
+        os.set_guard(block, Guard::Open);
+        free(&mut os, base, BLOCK);
+    }
+
+    /// The mirror: a handler has claimed a page (opening, not done) when its guard is
+    /// lifted and put on again. The lift waits for the opening instead of noting the page
+    /// open over the claim, so the guard put on after it is the last word, in the table and
+    /// on the OS alike. Before, the lift overwrote the claim, the guard was noted again,
+    /// and the handler's late opening left the table open over a read-only page, or the
+    /// OS open under a guard.
+    #[test]
+    fn a_lift_waits_for_a_handler_opening_the_page() {
+        let mut os = WinGuards::default();
+        let base = alloc(BLOCK);
+        let block = Span::new(base, base + BLOCK);
+        let target = base + 2 * PAGE;
+        os.set_guard(block, Guard::ReadOnly);
+        // The handler claims the page once the lift has read its entry: it finishes
+        // (own protection, noted open) 30 ms later, on its own thread.
+        let mut handler = None;
+        os.set_guard_between(block, Guard::Open, &mut || {
+            let Entry::ReadOnly { own, head } = table::get(target) else { panic!("guarded") };
+            assert!(table::replace(target, Entry::ReadOnly { own, head }, Entry::Opening(own)));
+            handler = Some(std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                protect(target, PAGE, own);
+                table::set(target, Entry::Open(own));
+            }));
+        });
+        os.set_guard(block, Guard::ReadOnly);
+        handler.expect("claimed").join().expect("the handler");
+        assert_eq!(table::get(target), Entry::ReadOnly { own: PAGE_READWRITE, head: false });
+        assert_eq!(now(target), PAGE_READONLY, "the table and the OS agree");
+        os.set_guard(block, Guard::Open);
+        free(&mut os, base, BLOCK);
     }
 
     #[test]
