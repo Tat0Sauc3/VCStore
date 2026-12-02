@@ -351,11 +351,22 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
     put(this, &Call::DispatchX { x, y, z, flags });
 }
 
-/// Buffers both known: a copy between resources; else between their addresses (title
-/// memory is one address space).
+/// A buffer's title address and bytes. Title buffers live in `mem`'s card copy of title
+/// memory: the host makes no copy of a buffer (only of textures the card writes), so the
+/// encoder finds no host resource for one and a copy naming it by resource was skipped
+/// ("copy missing: copy destination").
+fn buffer(this: This) -> Option<(u64, u64)> {
+    const BUFFER: u32 = 1;
+    resource::described(this)
+        .filter(|(at, d)| *at != 0 && d.dimension == BUFFER)
+        .map(|(at, d)| (at, d.width))
+}
+
+/// Between buffers, or with a side not known as a resource: a copy between their
+/// addresses (title memory is one address space). Else a copy between resources.
 extern "system" fn copy_buffer_region(this: This, dst: This, dst_offset: u64, src: This, src_offset: u64, bytes: u64) {
     match (resource::id(dst), resource::id(src)) {
-        (Some(d), Some(s)) => put(this, &Call::CopyBuffer {
+        (Some(d), Some(s)) if buffer(dst).is_none() || buffer(src).is_none() => put(this, &Call::CopyBuffer {
             dst: d,
             dst_offset,
             src: s,
@@ -370,10 +381,21 @@ extern "system" fn copy_buffer_region(this: This, dst: This, dst_offset: u64, sr
     }
 }
 
+/// Between buffers: a copy of title memory (the smaller of the two, as the bytes both
+/// hold). Else a copy between resources (textures whose copies the host keeps).
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
+    if let (Some((d, d_len)), Some((s, s_len))) = (buffer(dst), buffer(src)) {
+        put(this, &Call::CopyMemory { dst: d, src: s, bytes: d_len.min(s_len) });
+        return;
+    }
     if let (Some(dst), Some(src)) = (resource::id(dst), resource::id(src)) {
         put(this, &Call::CopyResource { dst, src });
     }
+}
+
+/// The console's `CopyResource` with flags (0x2b0 in the later layout): the copy alone.
+extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
+    copy_resource(this, dst, src);
 }
 
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, bytes: u64, _flags: u32) {
@@ -878,6 +900,7 @@ const fn list_table() -> [*const (); 160] {
     f[0x248 / 8] = wait32 as *const ();
     f[0x250 / 8] = wait64 as *const ();
     f[0x280 / 8] = dispatch_x as *const ();
+    f[0x2b0 / 8] = copy_resource_x as *const ();
     f[0x2d0 / 8] = write32_top as *const ();
     f[0x2d8 / 8] = write64_top as *const ();
     f[0x2e0 / 8] = write_end_of_shader as *const ();
@@ -1087,6 +1110,48 @@ mod tests {
         let calls = calls_of(l);
         assert_eq!(calls[0], Call::CopyMemory { dst: 0x10, src: 0x20, bytes: 64 });
         assert!(matches!(calls[1], Call::WriteBottom { addr: 0x30, value: 5, wide: true, .. }));
+    }
+
+    /// A committed buffer of `bytes`, in title memory.
+    fn buffer_of(bytes: u64) -> This {
+        let props = resource::HeapProperties { kind: 1, ..Default::default() };
+        let d = resource::ResourceDesc {
+            dimension: 1,
+            alignment: 0,
+            width: bytes,
+            height: 1,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 0,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 1,
+            flags: 0,
+        };
+        let mut b = std::ptr::null();
+        let iid = &resource::RESOURCE_IIDS[0];
+        let made = resource::create_committed(std::ptr::null(), &props, 0, &d, 0, std::ptr::null(), iid, &mut b);
+        assert_eq!(made, S_OK);
+        b
+    }
+
+    /// Title buffers live in `mem`'s card copy of title memory (the host makes no copy of
+    /// a buffer), so copies between buffers are copies of title memory at their
+    /// addresses: as `CopyResource` and `CopyBufferRegion`, and as the console's
+    /// `CopyResourceX` (0x2b0 in the later layout).
+    #[test]
+    fn copies_between_buffers_are_copies_of_title_memory() {
+        let (dst, src) = (buffer_of(256), buffer_of(256));
+        let (d, s) = (resource::address(dst), resource::address(src));
+        assert!(d != 0 && s != 0);
+        let l = new_list(0);
+        call::<extern "system" fn(This, This, u64, This, u64, u64)>(l, 0x78)(l, dst, 8, src, 16, 32);
+        call::<extern "system" fn(This, This, This)>(l, 0x88)(l, dst, src);
+        call::<extern "system" fn(This, This, This, u32)>(l, 0x2b0)(l, dst, src, 0);
+        let calls = calls_of(l);
+        assert_eq!(calls[0], Call::CopyMemory { dst: d + 8, src: s + 16, bytes: 32 });
+        assert_eq!(calls[1], Call::CopyMemory { dst: d, src: s, bytes: 256 });
+        assert_eq!(calls[2], Call::CopyMemory { dst: d, src: s, bytes: 256 });
     }
 
     /// Top- and bottom-of-pipe syncs reach the stream as flushes whose actions the work
