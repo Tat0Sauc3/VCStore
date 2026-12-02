@@ -134,6 +134,28 @@ struct State {
     found: Vec<(ResourceId, u64)>,
     /// The worker is running.
     worker: bool,
+    /// Byte buffers of reads done with, used again (a video's planes are read at every
+    /// submission: a fresh zeroed allocation each time faults its pages in again).
+    pool: Vec<Vec<u8>>,
+}
+
+/// Buffers kept for reads ([`State::pool`]).
+const POOL: usize = 32;
+
+/// A buffer of `size` bytes, from the pool when one is there (its old bytes are
+/// overwritten by the read).
+fn take_buffer(pool: &mut Vec<Vec<u8>>, size: usize) -> Vec<u8> {
+    let at = pool.iter().position(|b| b.len() == size).or_else(|| pool.iter().position(|b| b.capacity() >= size));
+    let mut b = at.map(|i| pool.swap_remove(i)).unwrap_or_default();
+    b.resize(size, 0);
+    b
+}
+
+/// A buffer done with, kept for another read.
+fn give_buffer(pool: &mut Vec<Vec<u8>>, b: Vec<u8>) {
+    if pool.len() < POOL && b.capacity() > 0 {
+        pool.push(b);
+    }
 }
 
 /// A copy for the worker to hash: its address and bytes, the hash of its last fill and
@@ -396,6 +418,7 @@ impl ReadOnly {
                 st.counters.checked_bytes += bytes.len() as u64;
                 st.counters.changed += u64::from(d != old);
                 if d == old {
+                    give_buffer(&mut st.pool, bytes);
                     let left = st.hot.get_mut(&id).map_or(0, |n| {
                         *n = n.saturating_sub(1);
                         *n
@@ -424,7 +447,9 @@ impl ReadOnly {
                 st.counters.checked += 1;
                 st.counters.checked_bytes += bytes.len() as u64;
                 st.counters.changed += u64::from(d != old);
-                if d != old {
+                if d == old {
+                    give_buffer(&mut st.pool, bytes);
+                } else {
                     st.hot.insert(id, HOT);
                     todo.push((id, t, bytes, d, true));
                 }
@@ -442,25 +467,31 @@ impl ReadOnly {
         let Ok(mut rec) = host.open(kind) else { return };
         let mut any = false;
         for (id, t, bytes, d, again) in todo {
-            let Some(res) = host.resource(id) else { continue };
-            match record(host, &mut rec, id, &res, &t, &bytes) {
+            let Some(res) = host.resource(id) else {
+                give_buffer(&mut st.pool, bytes);
+                continue;
+            };
+            let recorded = record(host, &mut rec, id, &res, &t, &bytes);
+            let len = bytes.len() as u64;
+            give_buffer(&mut st.pool, bytes);
+            match recorded {
                 Ok(upload) => {
                     any = true;
                     st.uploads.push((upload, host.queue(queue).fence.clone(), 0));
                     if let Some(e) = st.entries.get_mut(&id) {
                         e.digest = Some(d);
-                        e.bytes = bytes.len() as u64;
+                        e.bytes = len;
                         e.fill_no += 1;
                         e.filled = Some((std::time::Instant::now(), queue));
                     }
                     st.counters.fills += 1;
-                    st.counters.bytes += bytes.len() as u64;
+                    st.counters.bytes += len;
                     st.counters.refills += u64::from(again);
                     // The first fill of a large copy (a frame, a screen) is said, to follow
                     // what a run shows.
-                    if !again && bytes.len() >= 1 << 20 {
+                    if !again && len >= 1 << 20 {
                         let desc = st.entries.get(&id).map(|e| e.desc);
-                        tracing::info!(id = id.0, ?desc, bytes = bytes.len(), "a read-only texture's copy filled first (1 MiB or more)");
+                        tracing::info!(id = id.0, ?desc, bytes = len, "a read-only texture's copy filled first (1 MiB or more)");
                     }
                 }
                 Err(why) => {
@@ -559,10 +590,12 @@ fn read(st: &mut State, id: ResourceId) -> Option<(Texture, Vec<u8>, u64)> {
             return None;
         }
     };
-    let mut bytes = vec![0u8; usize::try_from(t.size).ok()?];
+    let size = usize::try_from(t.size).ok()?;
+    let (address, filled) = (e.desc.address, e.digest.is_some());
+    let mut bytes = take_buffer(&mut st.pool, size);
     let none = PhysSpan::new(Backing::Pages, Span::new(0, 0));
-    if vcs_mem::win::ProcessTitle.read(e.desc.address, none, &mut bytes).is_err() {
-        let (address, filled) = (e.desc.address, e.digest.is_some());
+    if vcs_mem::win::ProcessTitle.read(address, none, &mut bytes).is_err() {
+        give_buffer(&mut st.pool, bytes);
         st.counters.unread += 1;
         if st.unread.insert(id) {
             st.counters.unread_copies += 1;
@@ -570,7 +603,7 @@ fn read(st: &mut State, id: ResourceId) -> Option<(Texture, Vec<u8>, u64)> {
             // guard: bytes left on the card; none: not mapped, or mapped elsewhere).
             if st.counters.unread_copies <= 32 {
                 let guard = vcs_mem::win::table::get(address);
-                tracing::info!(id = id.0, address = format_args!("{address:#x}"), bytes = bytes.len(), filled, ?guard, "a read-only texture's title bytes could not be read (tried again at every submission)");
+                tracing::info!(id = id.0, address = format_args!("{address:#x}"), bytes = size, filled, ?guard, "a read-only texture's title bytes could not be read (tried again at every submission)");
             }
         }
         return None;
@@ -786,5 +819,27 @@ mod tests {
                 println!("{name}, {} MiB: {:.1} GB/s ({x:#x})", size >> 20, f64::from(times) * a.len() as f64 / s / 1e9);
             }
         }
+    }
+
+    /// A read's buffer given back is the one the next read of that size gets (no fresh
+    /// zeroed allocation per read: a video's planes are read at every submission), a
+    /// larger kept buffer serves a smaller read, and the pool keeps at most `POOL`.
+    #[test]
+    fn read_buffers_are_used_again() {
+        let mut pool = Vec::new();
+        let first = take_buffer(&mut pool, 4096);
+        assert_eq!(first.len(), 4096);
+        let at = first.as_ptr();
+        give_buffer(&mut pool, first);
+        let again = take_buffer(&mut pool, 4096);
+        assert_eq!(again.as_ptr(), at, "the same buffer, not a new allocation");
+        give_buffer(&mut pool, again);
+        let smaller = take_buffer(&mut pool, 1000);
+        assert_eq!((smaller.len(), smaller.as_ptr()), (1000, at));
+        assert!(pool.is_empty());
+        for _ in 0..POOL + 5 {
+            give_buffer(&mut pool, vec![0u8; 16]);
+        }
+        assert_eq!(pool.len(), POOL);
     }
 }
