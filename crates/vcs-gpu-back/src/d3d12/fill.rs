@@ -143,6 +143,14 @@ pub struct FillCounters {
     pub bytes: u64,
     /// Fills again after the title's bytes changed.
     pub refills: u64,
+    /// First fills of bytes that were all zero (then checked at every submission).
+    pub zero_fills: u64,
+    /// Probes of copies last filled all zero ([`probe`]), and the copies they found
+    /// written.
+    pub probes: u64,
+    pub probe_found: u64,
+    /// The time the probes took, on the submitting thread.
+    pub probe_ns: u64,
     /// Copies not filled: a format the host stands in for, depth or stencil, multisampled,
     /// a layout the detiling does not address.
     pub unsupported: u64,
@@ -216,6 +224,7 @@ fn lock_for_title(m: &Mutex<State>) -> std::sync::MutexGuard<'_, State> {
     st
 }
 
+#[allow(clippy::struct_excessive_bools)]
 struct Entry {
     desc: TitleResourceDesc,
     made: bool,
@@ -235,6 +244,8 @@ struct Entry {
     layout: Option<Texture>,
     /// When a draw's table last named it (view copies).
     named: Option<Instant>,
+    /// Its last fill was all zero: probed at every submission ([`probe`]).
+    zero: bool,
 }
 
 #[derive(Default)]
@@ -368,6 +379,29 @@ struct Job {
     bytes: u64,
     digest: u64,
     fill_no: u64,
+}
+
+/// Whether every byte is zero (word by word, then the rest).
+fn all_zero(bytes: &[u8]) -> bool {
+    let (words, rest) = bytes.as_chunks::<8>();
+    words.iter().all(|&w| u64::from_ne_bytes(w) == 0) && rest.iter().all(|&b| b == 0)
+}
+
+/// Words read from a copy whose last fill was all zero, at every submission.
+pub const PROBES: u64 = 8;
+
+/// Whether any of [`PROBES`] 8-byte words spread evenly over `bytes` bytes at `address`
+/// (the first and the last among them) reads as not zero with `read`. A title that
+/// writes a texture it left zero (a video decoding its first frame into its frame
+/// buffers) writes all of it, so a few words see it; one that writes a part only is
+/// seen by the worker's next pass instead.
+fn probe(address: u64, bytes: u64, read: &dyn Fn(u64, &mut [u8]) -> bool) -> bool {
+    if bytes < 8 {
+        return false;
+    }
+    let last = (bytes - 8) & !7;
+    let mut word = [0u8; 8];
+    (0..PROBES).any(|i| read((address + last * i / (PROBES - 1)) & !7, &mut word) && word != [0; 8])
 }
 
 /// Submissions a changed texture is checked at, unchanged, before it leaves the hot set.
@@ -523,7 +557,7 @@ fn layout(d: &TitleResourceDesc) -> Result<Texture, &'static str> {
 impl ReadOnly {
     /// The title created texture `id`, which the card only reads.
     pub fn told(&self, id: ResourceId, desc: TitleResourceDesc) {
-        lock_for_title(&self.0).entries.insert(id, Entry { desc, made: false, skip: false, digest: None, bytes: 0, fill_no: 0, on_card: false, filled: None, layout: None, named: None });
+        lock_for_title(&self.0).entries.insert(id, Entry { desc, made: false, skip: false, digest: None, bytes: 0, fill_no: 0, on_card: false, filled: None, layout: None, named: None, zero: false });
     }
 
     /// The title released `id`.
@@ -739,6 +773,33 @@ impl ReadOnly {
                 }
             }
         }
+        // Copies last filled all zero: a few words each; one written is read whole and
+        // filled again, and is hot from then on.
+        let zeros: Vec<(ResourceId, u64, u64)> = st
+            .order
+            .iter()
+            .filter_map(|id| st.entries.get(id).filter(|e| e.zero && !e.on_card && !e.skip).map(|e| (*id, e.desc.address, e.bytes)))
+            .filter(|z| !todo.iter().any(|t| t.0 == z.0))
+            .collect();
+        let none = PhysSpan::new(Backing::Pages, Span::new(0, 0));
+        let title = |at: u64, out: &mut [u8]| vcs_mem::win::ProcessTitle.read(at, none, out).is_ok();
+        let probing = Instant::now();
+        let mut written = Vec::new();
+        for (id, address, bytes) in zeros {
+            st.counters.probes += 1;
+            if !probe(address, bytes, &title) {
+                continue;
+            }
+            written.push(id);
+        }
+        st.counters.probe_ns = st.counters.probe_ns.saturating_add(ns_of(probing.elapsed()));
+        for id in written {
+            st.counters.probe_found += 1;
+            if let Some((t, bytes, d)) = read(&mut st, id) {
+                st.hot.insert(id, HOT);
+                todo.push((id, t, bytes, d, true));
+            }
+        }
         if todo.is_empty() {
             return;
         }
@@ -769,6 +830,12 @@ impl ReadOnly {
             };
             let recorded = record(host, &mut rec, id, &res, &t, &bytes, st.ring.as_mut());
             let len = bytes.len() as u64;
+            // A fill of bytes that are all zero: most likely memory the title has not
+            // written yet (a video's frame buffers, filled at a menu long before the first
+            // frame is decoded into them). Probed at every submission, so the title's first
+            // write is filled at the next submission, not at the worker's next pass (until
+            // then the card sampled zeros: a video's first frames were green).
+            let zero = all_zero(&bytes);
             give_buffer(&mut st.pool, bytes);
             match recorded {
                 Ok(staged) => {
@@ -785,6 +852,7 @@ impl ReadOnly {
                         e.bytes = len;
                         e.fill_no += 1;
                         e.filled = Some((std::time::Instant::now(), queue));
+                        e.zero = zero;
                     }
                     st.counters.fills += 1;
                     st.counters.bytes += len;
@@ -797,6 +865,7 @@ impl ReadOnly {
                         }
                     }
                     st.counters.refills += u64::from(again);
+                    st.counters.zero_fills += u64::from(zero);
                     // The first fill of a large copy (a frame, a screen) is said, to follow
                     // what a run shows.
                     if !again && len >= 1 << 20 {
@@ -1403,5 +1472,38 @@ mod tests {
             give_buffer(&mut pool, vec![0u8; 16]);
         }
         assert_eq!(pool.len(), POOL);
+    }
+
+    #[test]
+    fn all_zero_sees_any_byte_that_is_not() {
+        assert!(all_zero(&[]) && all_zero(&[0; 13]) && all_zero(&[0; 64]));
+        for len in [1usize, 7, 8, 9, 64, 67] {
+            for at in 0..len {
+                let mut b = vec![0u8; len];
+                b[at] = 1;
+                assert!(!all_zero(&b), "byte {at} of {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_probe_sees_a_whole_write_and_reads_only_inside_the_copy() {
+        let mem = std::cell::RefCell::new(vec![0u8; 4096 + 12]);
+        let reads = std::cell::RefCell::new(Vec::new());
+        let read = |at: u64, out: &mut [u8]| {
+            reads.borrow_mut().push(at);
+            let at = usize::try_from(at - 0x1000).expect("inside");
+            out.copy_from_slice(&mem.borrow()[at..at + out.len()]);
+            true
+        };
+        let bytes = mem.borrow().len() as u64;
+        assert!(!probe(0x1000, bytes, &read), "all zero");
+        let r = reads.borrow().clone();
+        assert_eq!((r.len() as u64, r[0], r.iter().all(|a| a % 8 == 0 && a + 8 <= 0x1000 + bytes)), (PROBES, 0x1000, true), "{r:x?}");
+        // A frame decoded into it: every word written.
+        mem.borrow_mut().fill(16);
+        assert!(probe(0x1000, bytes, &read));
+        // Too small to hold a word, or unreadable: not seen.
+        assert!(!probe(0x1000, 7, &read) && !probe(0x1000, bytes, &|_, _| false));
     }
 }

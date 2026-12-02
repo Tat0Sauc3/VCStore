@@ -836,6 +836,44 @@ fn device_fills_the_copy_of_a_texture_the_card_only_reads() {
     assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
 }
 
+/// A texture filled while its bytes are all zero (a video's frame buffer, filled at a menu
+/// long before the first frame is decoded into it) is probed at every submission, however
+/// many went by: the title's first write is on the card at the next submission, not at the
+/// worker's next pass (until then the card sampled zeros: the movie's first frames were
+/// green).
+#[test]
+#[allow(clippy::many_single_char_names)]
+fn device_sees_the_first_write_to_a_texture_filled_while_zero_at_the_next_submission() {
+    use crate::resources::{TitleResourceDesc, TitleResources};
+    use vcs_formats::texture::{Dimension, Texture, TextureDesc, layout_swizzle};
+    let Some(device) = device() else { return };
+    let host = D3d12Host::new(&device, false).expect("host");
+    let q = host.create_queue(HostKind::Direct, crate::HostPriority::Normal).expect("queue");
+    let (w, h) = (64u32, 32u32);
+    let swizzle = layout_swizzle(Dimension::Tex2d, 0, 0).expect("swizzle");
+    let mut t = Texture::new(&TextureDesc { dimension: Dimension::Tex2d, width: w, height: h, depth_or_array: 1, mips: 1, format: 28, samples: 1, swizzle }).expect("layout");
+    t.planes[0].layout.configure_xor(vcs_res::console::current().pipes());
+    let mut title = vec![0u8; t.size as usize];
+    let desc = TitleResourceDesc { dimension: 3, width: u64::from(w), height: h, depth_or_array_size: 1, mip_levels: 1, format: 28, sample_count: 1, flags: 0, layout: 0, address: title.as_ptr() as u64 };
+    host.created(ResourceId(11), &desc).expect("told");
+    host.read_only_copy(ResourceId(11)).expect("made on ask");
+    host.before_segment(q);
+    let c = host.fill_counters();
+    assert_eq!((c.fills, c.zero_fills), (1, 1), "filled once, from zeros: {c:?}");
+    // More submissions than a changed copy stays hot for, with it unchanged.
+    for _ in 0..=crate::d3d12::fill::HOT {
+        host.before_segment(q);
+    }
+    assert_eq!(host.fill_counters().refills, 0, "unchanged, not filled again");
+    // The title writes it (a decoded frame), and submits at once.
+    let linear: Vec<u8> = (0..w * h * 4).map(|i| (i as u8).wrapping_mul(5).wrapping_add(3)).collect();
+    t.planes[0].layout.tile(&mut title, 0, 0, &linear, w as usize * 4, (w * h * 4) as usize).expect("tiles");
+    host.before_segment(q);
+    assert_eq!(host.fill_counters().refills, 1, "filled again at the next submission, not a pass later");
+    host.released(ResourceId(11));
+    assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
+}
+
 /// An image view the title made from memory, with no texture resource: a host texture of
 /// the view's own description (size, format, tiling mode), filled from the title's bytes,
 /// detiled; the same description asked again is the same texture.
