@@ -596,6 +596,57 @@ fn device_makes_title_texture_copies_castable_to_their_size() {
     assert!(errors.is_empty(), "debug layer: {errors:#?}");
 }
 
+/// An unordered-access view the title names in an sRGB format, of a title texture made in
+/// it: D3D12 takes no sRGB format for unordered access (debug message 342, then the
+/// device is removed), so the view is made in its linear twin and the debug layer stays
+/// quiet; a format the card takes for no unordered access at all is refused (its slot
+/// reads null) rather than made.
+#[test]
+fn device_makes_srgb_unordered_access_views_linear() {
+    use vcs_desc::views::{HostDim, HostView};
+    use vcs_desc::Usage;
+    let Some(device) = device() else { return };
+    // SAFETY: plain heap creation.
+    let heap: ID3D12DescriptorHeap = unsafe {
+        device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 1, ..Default::default() })
+    }
+    .expect("heap");
+    // SAFETY: a heap of ours.
+    let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+    let uav = |format| HostView {
+        usage: Usage::Uav,
+        format,
+        dim: HostDim::Tex2d,
+        mapping: 0x1688,
+        first_mip: 0,
+        mips: 1,
+        first_layer: 0,
+        layers: 1,
+        plane: 0,
+        min_lod: 0.0,
+        first_element: 0,
+        elements: 0,
+        stride: 0,
+    };
+    for format in [29u32, 91] {
+        let d = crate::resources::TitleResourceDesc { dimension: 3, width: 64, height: 64, depth_or_array_size: 1, mip_levels: 1, format, sample_count: 1, flags: 0x4, layout: 0, address: 0 };
+        let tex = title_texture(&device, &d).expect("made");
+        if vcs_desc::d3d12::facts(&tex).flags & 0x4 == 0 {
+            eprintln!("format {format}: no unordered access on its copy here: nothing to check");
+            continue;
+        }
+        vcs_desc::d3d12::checked_view(&device, &tex, &uav(format), at).unwrap_or_else(|e| panic!("{format}: {e:?}"));
+        // SAFETY: a device of ours.
+        assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok(), "{format}");
+    }
+    // Shared-exponent colour takes no unordered access on any card: refused, not made.
+    let d = crate::resources::TitleResourceDesc { dimension: 3, width: 64, height: 64, depth_or_array_size: 1, mip_levels: 1, format: 42, sample_count: 1, flags: 0x4, layout: 0, address: 0 };
+    let tex = title_texture(&device, &d).expect("made");
+    assert!(vcs_desc::d3d12::checked_view(&device, &tex, &uav(67), at).is_err());
+    let errors = D3d12Host::new(&device, false).expect("host").debug_errors();
+    assert!(errors.is_empty(), "debug layer: {errors:#?}");
+}
+
 /// Render-target and depth views are checked as D3D12 checks them before they are made:
 /// a format outside the texture's family and castable formats, a mip or layer past its
 /// own, are refused (they would remove the device).
@@ -605,12 +656,70 @@ fn device_refuses_target_views_d3d12_would_refuse() {
     let Some(device) = device() else { return };
     let d = crate::resources::TitleResourceDesc { dimension: 3, width: 64, height: 64, depth_or_array_size: 1, mip_levels: 1, format: 65, sample_count: 1, flags: 0x1, layout: 0, address: 0 };
     let tex = title_texture(&device, &d).expect("made");
-    assert!(target_view_ok(&tex, DXGI_FORMAT(65), 0, 0).is_ok());
-    assert!(target_view_ok(&tex, DXGI_FORMAT(28), 0, 0).is_err(), "32 bits over 8");
-    assert!(target_view_ok(&tex, DXGI_FORMAT(65), 1, 0).is_err());
-    assert!(target_view_ok(&tex, DXGI_FORMAT(65), 0, 1).is_err());
+    assert!(target_view_ok(&tex, DXGI_FORMAT(65), 0, 0, false).is_ok());
+    assert!(target_view_ok(&tex, DXGI_FORMAT(28), 0, 0, false).is_err(), "32 bits over 8");
+    assert!(target_view_ok(&tex, DXGI_FORMAT(65), 1, 0, false).is_err());
+    assert!(target_view_ok(&tex, DXGI_FORMAT(65), 0, 1, false).is_err());
     let castable = castable_device(&device).is_some();
-    assert_eq!(target_view_ok(&tex, DXGI_FORMAT(61), 0, 0).is_ok(), castable, "R8 over A8 only when castable");
+    assert_eq!(target_view_ok(&tex, DXGI_FORMAT(61), 0, 0, false).is_ok(), castable, "R8 over A8 only when castable");
+    // The card takes no depth in an 8-bit colour format.
+    assert!(target_view_ok(&tex, DXGI_FORMAT(65), 0, 0, true).is_err());
+    // A typeless texture: a typed render target of its family, never its own format.
+    let d = crate::resources::TitleResourceDesc { format: 27, ..d };
+    let tex = title_texture(&device, &d).expect("made");
+    assert!(target_view_ok(&tex, DXGI_FORMAT(27), 0, 0, false).is_err(), "typeless");
+    assert!(target_view_ok(&tex, DXGI_FORMAT(vcs_desc::formats::typed(27) as i32), 0, 0, false).is_ok());
+    // A typeless depth texture: its depth member.
+    let d = crate::resources::TitleResourceDesc { format: 39, flags: 0x2, ..d };
+    let tex = title_texture(&device, &d).expect("made");
+    assert!(target_view_ok(&tex, DXGI_FORMAT(39), 0, 0, true).is_err(), "typeless");
+    assert!(target_view_ok(&tex, DXGI_FORMAT(vcs_desc::formats::depth_typed(39) as i32), 0, 0, true).is_ok());
+    let errors = D3d12Host::new(&device, false).expect("host").debug_errors();
+    assert!(errors.is_empty(), "debug layer: {errors:#?}");
+}
+
+/// A plane the composition reads: a typeless copy is read in its typed member, a layer
+/// past its own is refused, and a depth copy (which the card cannot read as made) too.
+#[test]
+fn device_reads_planes_only_in_views_d3d12_takes() {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+    let Some(device) = device() else { return };
+    let d = crate::resources::TitleResourceDesc { dimension: 3, width: 64, height: 64, depth_or_array_size: 1, mip_levels: 1, format: 27, sample_count: 1, flags: 0x1, layout: 0, address: 0 };
+    let tex = title_texture(&device, &d).expect("made");
+    assert_eq!(plane_view_format(&tex, 0, 0), Ok(DXGI_FORMAT(28)));
+    assert!(plane_view_format(&tex, 0, 1).is_err());
+    assert!(plane_view_format(&tex, 1, 0).is_err());
+    let d = crate::resources::TitleResourceDesc { format: 45, flags: 0x2, ..d };
+    let tex = title_texture(&device, &d).expect("made");
+    assert!(plane_view_format(&tex, 0, 0).is_err(), "depth-stencil format");
+}
+
+/// Whole-resource and buffer copies are checked as D3D12 checks them (no device needed).
+#[test]
+fn copies_d3d12_would_refuse_are_refused() {
+    let tex = |format: i32, w: u64| D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: w,
+        Height: 16,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT(format),
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    let buf = |w: u64| D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_BUFFER, Width: w, Height: 1, DepthOrArraySize: 1, MipLevels: 1, ..Default::default() };
+    assert!(copy_ok(&tex(28, 16), &tex(29, 16)).is_ok(), "one family");
+    assert!(copy_ok(&tex(28, 16), &tex(41, 16)).is_ok(), "one size, castable");
+    assert!(copy_ok(&tex(28, 16), &tex(28, 32)).is_err(), "sizes");
+    assert!(copy_ok(&tex(71, 16), &tex(28, 16)).is_err(), "block-compressed against colour");
+    assert!(copy_ok(&tex(28, 16), &tex(61, 16)).is_err(), "32 against 8 bits");
+    assert!(copy_ok(&tex(28, 16), &buf(16)).is_err());
+    assert!(copy_ok(&buf(256), &buf(256)).is_ok());
+    assert!(copy_ok(&buf(256), &buf(512)).is_err());
+    assert!(buffer_copy_ok(&buf(256), 0, &buf(512), 256, 256).is_ok());
+    assert!(buffer_copy_ok(&buf(256), 16, &buf(512), 0, 256).is_err());
+    assert!(buffer_copy_ok(&buf(256), 0, &buf(512), u64::MAX, 2).is_err());
+    assert!(buffer_copy_ok(&tex(28, 16), 0, &buf(512), 0, 4).is_err());
 }
 
 /// A texture the card only reads: no copy at its creation; a view's ask makes one, filled
