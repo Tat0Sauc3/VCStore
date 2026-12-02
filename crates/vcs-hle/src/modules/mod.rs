@@ -30,6 +30,8 @@ pub mod lifecycle;
 pub mod media;
 #[cfg(windows)]
 pub mod net;
+#[cfg(windows)]
+pub mod offline;
 pub mod rpcrt4;
 pub mod speech;
 #[cfg(windows)]
@@ -59,6 +61,31 @@ pub mod xuser;
 
 use crate::HleModule;
 
+/// Logs `network blocked: <api>` the first time `api` refuses to reach the
+/// network, with the first destination it was asked for (never a payload);
+/// later refusals by the same entry point go to the debug level. A
+/// destination equal to the PC's own name prints as `<pc>`.
+///
+/// The title runs offline: there is no switch that lets it out (nothing in
+/// this project needs the network), and every entry point that could reach
+/// it fails as on a machine without one.
+pub(crate) fn network_blocked(api: &'static str, destination: &str) {
+    use std::sync::Mutex;
+    let own = ["COMPUTERNAME", "USERDOMAIN"]
+        .iter()
+        .filter_map(|name| std::env::var(name).ok())
+        .any(|name| !name.is_empty() && name.eq_ignore_ascii_case(destination));
+    let destination = if own { "<pc>" } else { destination };
+    static SEEN: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if seen.contains(&api) {
+        tracing::debug!(%destination, "network blocked: {api}");
+    } else {
+        seen.push(api);
+        tracing::info!(%destination, "network blocked: {api}");
+    }
+}
+
 pub(crate) fn all() -> Vec<HleModule> {
     let mut all = vec![
         kernel::module(),
@@ -86,6 +113,8 @@ pub(crate) fn all() -> Vec<HleModule> {
     all.push(lifecycle::module());
     #[cfg(windows)]
     all.push(net::module());
+    #[cfg(windows)]
+    all.extend(offline::modules());
     all.push(rpcrt4::module());
     #[cfg(windows)]
     all.push(xmem::module());
