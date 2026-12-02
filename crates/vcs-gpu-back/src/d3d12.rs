@@ -98,10 +98,11 @@ pub trait CardSpace: Send + std::marker::Sync {
     fn contiguous(&self, phys: PhysSpan) -> u64 {
         phys.span.len()
     }
-    /// Makes the mapping changes since the last call before `queue` runs anything further,
-    /// and after the work of every queue in `behind` (its fence and the last value it was
-    /// asked to signal): a tile is never remapped under work still reading or writing it.
-    fn map_on(&self, _queue: &ID3D12CommandQueue, _behind: &[(ID3D12Fence, u64)]) {}
+    /// Makes the mapping changes since the last call before `queue` runs anything further.
+    /// Unmappings and changes go after the work of every queue in `behind` (its fence and
+    /// the value to wait for): a tile is never remapped under work still reading or
+    /// writing it. `bounded`: some queue's value stops before a fence wait not met yet.
+    fn map_on(&self, _queue: &ID3D12CommandQueue, _behind: &[(ID3D12Fence, u64)], _bounded: bool) {}
     /// Whether submission `seq` has writes to copy out.
     fn reads_back(&self, _seq: u64) -> bool {
         false
@@ -121,8 +122,8 @@ impl<T: CardSpace + ?Sized> CardSpace for Arc<T> {
     fn contiguous(&self, phys: PhysSpan) -> u64 {
         (**self).contiguous(phys)
     }
-    fn map_on(&self, queue: &ID3D12CommandQueue, behind: &[(ID3D12Fence, u64)]) {
-        (**self).map_on(queue, behind);
+    fn map_on(&self, queue: &ID3D12CommandQueue, behind: &[(ID3D12Fence, u64)], bounded: bool) {
+        (**self).map_on(queue, behind, bounded);
     }
     fn reads_back(&self, seq: u64) -> bool {
         (**self).reads_back(seq)
@@ -146,6 +147,9 @@ struct HostQ {
     fence: ID3D12Fence,
     /// The last value signalled; held while executing so values follow call order.
     value: Mutex<u64>,
+    /// Fence waits sent to the queue and not met when last looked at: the fence, the
+    /// value, and the queue's own value before the wait ([`D3d12Host::card_map`]).
+    waits: Mutex<Vec<(ID3D12Fence, u64, u64)>>,
 }
 
 struct Retired {
@@ -869,6 +873,7 @@ impl Host for D3d12Host {
             fence_id,
             fence,
             value: Mutex::new(0),
+            waits: Mutex::new(Vec::new()),
         }));
         Ok(HostQueueId(q.len() as u16 - 1))
     }
@@ -1045,13 +1050,23 @@ impl Host for D3d12Host {
         if let Some(card) = read(&self.card).as_ref() {
             // Every queue's work so far, this one's included: the card's own queue
             // remaps tiles, and D3D12 refuses a remap of tiles another queue's work in
-            // flight still uses (debug layer error 1047).
+            // flight still uses (debug layer error 1047). A queue with a fence wait not
+            // met yet counts only up to that wait: its signal may be sent later, behind
+            // the wait for these mappings (a title fence signalled on another queue, or
+            // by the CPU), and waiting past it could hang every queue.
+            let mut bounded = false;
             let behind: Vec<(ID3D12Fence, u64)> = read(&self.queues)
                 .iter()
-                .map(|q| (q.fence.clone(), *lock(&q.value)))
-                .filter(|&(_, v)| v > 0)
+                .filter_map(|q| {
+                    let value = *lock(&q.value);
+                    let mut waits = lock(&q.waits);
+                    unmet(&mut waits);
+                    let upto = waits.iter().map(|&(_, _, at)| at).min().unwrap_or(value);
+                    bounded |= upto < value;
+                    (upto > 0).then(|| (q.fence.clone(), upto))
+                })
                 .collect();
-            card.map_on(&self.queue(queue).queue, &behind);
+            card.map_on(&self.queue(queue).queue, &behind, bounded);
         }
     }
 
@@ -1144,6 +1159,14 @@ impl Host for D3d12Host {
     fn wait(&self, queue: HostQueueId, fence: HostFenceId, value: u64) -> Result<(), HostError> {
         let q = self.queue(queue);
         let f = self.fence(fence).ok_or(HostError::Unsupported("fence"))?;
+        // Kept while not met: the card's remaps do not wait past it ([`Self::card_map`]).
+        // SAFETY: a fence of ours.
+        if unsafe { f.GetCompletedValue() } < value {
+            let at = *lock(&q.value);
+            let mut waits = lock(&q.waits);
+            unmet(&mut waits);
+            waits.push((f.clone(), value, at));
+        }
         // SAFETY: a queue and a fence of ours.
         unsafe { q.queue.Wait(&f, value) }.map_err(failed("Wait"))
     }
@@ -1254,6 +1277,12 @@ fn pieces<'a>(
 }
 
 /// Waits on the CPU for `fence` to reach `value`.
+/// Keeps the fence waits of a queue not met yet.
+fn unmet(waits: &mut Vec<(ID3D12Fence, u64, u64)>) {
+    // SAFETY: fences of ours.
+    waits.retain(|(f, value, _)| unsafe { f.GetCompletedValue() } < *value);
+}
+
 pub(crate) fn wait_fence(fence: &ID3D12Fence, value: u64, timeout: Duration) -> Result<bool, HostError> {
     // SAFETY: an event of our own for this wait, closed before returning.
     unsafe {
