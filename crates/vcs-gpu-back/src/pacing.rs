@@ -21,7 +21,9 @@
 //! - When a frame's fence has passed, the hooks are called with its number (the
 //!   descriptor ring frees by frame, `vcs_desc::Fence`).
 //! - Present intervals and outcomes per window ([`Window`], taken from `VIctory`).
+//! - Every present-to-present time of the run, for its frame rate ([`FrameTimes`]).
 
+mod frametimes;
 mod window;
 
 use std::collections::VecDeque;
@@ -29,6 +31,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+pub use frametimes::{FrameTimes, Fps};
 use vcs_graph::{MAX_PLANES, PresentFlags, Subresource};
 pub use window::Window;
 
@@ -112,6 +115,8 @@ pub struct Pacer {
     /// What the last present that passed shows.
     on_screen: Vec<Subresource>,
     window: Window,
+    /// The run's present-to-present times.
+    times: FrameTimes,
     last: Option<Instant>,
     /// Tokens: the last given, and the last presented.
     issued: u64,
@@ -128,6 +133,7 @@ impl Pacer {
             in_flight: VecDeque::new(),
             on_screen: Vec::new(),
             window: Window::default(),
+            times: FrameTimes::default(),
             last: None,
             issued: 0,
             shown_token: 0,
@@ -217,6 +223,9 @@ impl Pacer {
         let now = Instant::now();
         let interval = self.last.map(|t| now - t);
         self.last = Some(now);
+        if let Some(dt) = interval {
+            self.times.add(dt);
+        }
         let (first, retry) = match *outcome {
             PresentOutcome::Shown { first, retry } => (first, retry),
             PresentOutcome::Lost(hr) => (hr, None),
@@ -369,6 +378,13 @@ impl<H: Host> Pacing<H> {
     /// The present window since the last call.
     pub fn take_window(&self) -> Window {
         lock(&self.pacer).take_window()
+    }
+
+    /// The frame rate over the presents from the `from`-th on (0: the whole run), and the
+    /// presents measured so far (the next call's `from` for what comes after this one).
+    pub fn fps(&self, from: usize) -> (Option<Fps>, usize) {
+        let p = lock(&self.pacer);
+        (p.times.fps(from), p.times.len())
     }
 
     /// Frames in flight now.

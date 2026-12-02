@@ -745,6 +745,35 @@ fn fit_into(area: &RECT, width: i32, height: i32) -> (i32, i32) {
 /// own name, or none): the program's name, not the title's.
 pub const WINDOW_TITLE: &str = "VCStore";
 
+/// The start of a caption that is ours with a status after the name
+/// (`VCStore · 30.0 fps · …`, [`show_status`]): kept, not taken for the title's own.
+pub const STATUS_PREFIX: &str = "VCStore · ";
+
+/// Shows `status` after the program's name in the title window's caption. Sent with a
+/// time-out: the title's thread runs that window and may be busy or waiting, and a
+/// caption is not worth waiting for.
+pub fn show_status(status: &str) {
+    let Some(hwnd) = title_window() else { return };
+    let text: Vec<u16> = format!("{STATUS_PREFIX}{status}")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    let mut result = 0usize;
+    // SAFETY: a message to the title's top-level window; `text` lives over the call (the
+    // system copies it for the window's thread).
+    unsafe {
+        wm::SendMessageTimeoutW(
+            hwnd as HWND,
+            wm::WM_SETTEXT,
+            0,
+            text.as_ptr() as LPARAM,
+            wm::SMTO_ABORTIFHUNG | wm::SMTO_NORMAL,
+            200,
+            &raw mut result,
+        );
+    }
+}
+
 /// [`WINDOW_TITLE`], NUL-terminated UTF-16.
 fn window_title_wide() -> &'static [u16] {
     static WIDE: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
@@ -762,7 +791,7 @@ fn caption_asked(asked: *const u16) -> bool {
         // SAFETY: `len` units were just read.
         String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(asked, len) })
     };
-    if asked == WINDOW_TITLE {
+    if asked == WINDOW_TITLE || asked.starts_with(STATUS_PREFIX) {
         return false;
     }
     static SAID: AtomicBool = AtomicBool::new(false);
@@ -1889,6 +1918,10 @@ mod tests {
         // SAFETY: our window.
         unsafe { wm::SetWindowTextA(hwnd, c"renamed".as_ptr().cast()) };
         assert_eq!(caption(), "VCStore");
+        // Our own status after the name stays (the frame rate).
+        // SAFETY: our window.
+        unsafe { wm::SetWindowTextW(hwnd, w!("VCStore · 30.0 fps")) };
+        assert_eq!(caption(), "VCStore · 30.0 fps");
         // SAFETY: our window.
         unsafe { wm::DestroyWindow(hwnd) };
     }
