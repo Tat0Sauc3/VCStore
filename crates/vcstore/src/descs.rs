@@ -62,6 +62,8 @@ use vcs_graph::{TimeSource, WriteLabel};
 use vcs_mem::{Backing, Guards, PhysSpan, SharedMem, Span, Staging, TitleMemory};
 use windows::Win32::Graphics::Direct3D12::{D3D12_GPU_DESCRIPTOR_HANDLE, ID3D12DescriptorHeap, ID3D12Device};
 
+use crate::desc_time::{CheckTimes, Split, TimedHost, TimedMem};
+
 /// Staging views (made once per content, copied into the visible heap).
 const STAGING: u32 = 1 << 18;
 
@@ -190,6 +192,8 @@ struct Inner {
     direct: Option<u64>,
     checks: u64,
     busy: Duration,
+    /// Where the checks' time went ([`crate::desc_time`]).
+    times: CheckTimes,
     tables: TableCounters,
 }
 
@@ -267,9 +271,28 @@ impl DescRun {
         // An image view the title made from memory, with no texture resource: a host
         // texture of the view's own description, filled as the read-only ones are.
         let made = Arc::clone(&kept);
+        let maps = Arc::clone(&mem);
         let images: Arc<Images> = Arc::new(move |view: &vcs_desc::ImageView| {
             let desc = vcs_gpu_back::d3d12::fill::desc_of_view(view)?;
-            let (_, r) = made.view_texture(desc)?;
+            // A view of bytes `mem` does not map (a stale or unused slot's words) gets no
+            // copy, counted: its slot reads null. Its bytes could never be read, and each
+            // such copy was tried again and again.
+            let bytes = vcs_gpu_back::d3d12::fill::title_bytes(&desc).unwrap_or(1).max(1);
+            if let Some(span) = Span::at(desc.address, bytes)
+                && maps.with(|m| m.maps(span)) == Some(false)
+            {
+                made.view_unmapped();
+                return None;
+            }
+            let registry = &vcs_device::layer().registry;
+            let at = if registry.resource_at(desc.address).is_some() {
+                vcs_gpu_back::d3d12::ViewAddress::LiveResource
+            } else if registry.ever_held(desc.address) {
+                vcs_gpu_back::d3d12::ViewAddress::ReleasedResource
+            } else {
+                vcs_gpu_back::d3d12::ViewAddress::NeverResource
+            };
+            let (_, r) = made.view_texture(desc, at)?;
             // SAFETY: a resource of ours.
             let format = unsafe { r.GetDesc() }.Format.0 as u32;
             Some((r, vcs_desc::views::HostResource { address: view.address, bytes: 0, texture: Some(format) }))
@@ -299,6 +322,7 @@ impl DescRun {
                 direct: None,
                 checks: 0,
                 busy: Duration::ZERO,
+                times: CheckTimes::default(),
                 tables: TableCounters::default(),
             }),
             told: Mutex::new(Vec::new()),
@@ -491,15 +515,26 @@ impl DescRun {
         }
         // Textures added or removed since the last check: direct slots naming their bytes
         // are made again, with the new generation (`DescHeap::resource_moved`).
+        let marking = Instant::now();
         for span in vcs_device::layer().registry.take_moved() {
             inner.heap.resource_moved(span.start..span.end);
         }
+        let moved = marking.elapsed();
         inner.checks += 1;
         inner.heap.begin_frame(inner.checks);
-        inner.heap.check_at_submission(&mut inner.title, &mut inner.host);
-        inner.busy += start.elapsed();
+        let split = Split::default();
+        inner.heap.check_at_submission(
+            &mut TimedMem { mem: &mut inner.title, split: &split },
+            &mut TimedHost { host: &mut inner.host, split: &split },
+        );
+        let took = start.elapsed();
+        inner.busy += took;
+        inner.times.add(&split, moved, took);
         for r in vcs_desc::d3d12::new_refusals() {
             tracing::warn!("desc: a host view D3D12 would refuse is not made (its slot reads null; the first of its reason): {r}");
+        }
+        for f in vcs_desc::d3d12::new_linearised() {
+            tracing::warn!("desc: an unordered-access view in an sRGB format, which D3D12 refuses, is made in its linear twin (stores write unencoded values; the first of its format): {f}");
         }
     }
 
@@ -557,7 +592,7 @@ impl DescRun {
         let c = inner.heap.counters();
         let t = &inner.tables;
         format!(
-            "heaps {}, checks {}, busy {} ms, slots read {}, changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}, refused {:?}, not made {:?}; ring: tables {} (made {}, reused {}, capped {}, entries past the heap {}), one-view {} (made {}, reused {}), slots used {} of {}, wraps {}, full {} (held {}), outside the heaps {}; read-only textures {:?}, not filled {:?}",
+            "heaps {}, checks {}, busy {} ms, slots read {}, changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}, refused {:?}, not made {:?}; ring: tables {} (made {}, reused {}, capped {}, entries past the heap {}), one-view {} (made {}, reused {}), slots used {} of {}, wraps {}, full {} (held {}), outside the heaps {}; read-only textures {:?}, not filled {:?}; check time: {}; {}",
             inner.heaps.len(),
             c.checks,
             inner.busy.as_millis(),
@@ -585,7 +620,9 @@ impl DescRun {
             c.ring_held,
             t.outside,
             self.host.fill_counters(),
-            self.host.fill_reasons()
+            self.host.fill_reasons(),
+            inner.times.line(),
+            self.host.view_census(Duration::from_secs(10))
         )
     }
 }

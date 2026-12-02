@@ -28,6 +28,9 @@
 //!    process). When the title ends by itself, the frame thread stops and the swap chain
 //!    is closed once its queue is idle (`SwapChain::close`).
 
+use windows::Win32::Graphics::Dxgi::{DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO, IDXGIAdapter3};
+use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+use windows::Win32::System::Threading::GetCurrentProcess;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -277,7 +280,42 @@ struct FrameThread {
     thread: Option<JoinHandle<()>>,
 }
 
+/// The card's memory and the process's page faults, for the 5-second line.
+#[derive(Default)]
+struct MachineLine {
+    /// The process's page faults at the last line.
+    faults: Option<u32>,
+}
+
+impl MachineLine {
+    fn line(&mut self, adapter: Option<&IDXGIAdapter3>) {
+        let mib = |b: u64| b >> 20;
+        let query = |group| {
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            // SAFETY: a plain query into a structure of ours.
+            adapter.and_then(|a| unsafe { a.QueryVideoMemoryInfo(0, group, &raw mut info) }.ok()).map(|()| info)
+        };
+        let local = query(DXGI_MEMORY_SEGMENT_GROUP_LOCAL);
+        let system = query(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL);
+        let mut counters = PROCESS_MEMORY_COUNTERS { cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32, ..Default::default() };
+        // SAFETY: a plain query of our own process into a structure of its size.
+        let faults = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, counters.cb) }.ok().map(|()| counters.PageFaultCount);
+        let new_faults = faults.zip(self.faults).map(|(now, then)| now.wrapping_sub(then));
+        self.faults = faults;
+        tracing::info!(
+            card_budget_mib = local.map(|i| mib(i.Budget)),
+            card_used_mib = local.map(|i| mib(i.CurrentUsage)),
+            system_budget_mib = system.map(|i| mib(i.Budget)),
+            system_used_mib = system.map(|i| mib(i.CurrentUsage)),
+            page_faults = new_faults,
+            working_set_mib = mib(counters.WorkingSetSize as u64),
+            "memory: the card's (local, and system memory it uses) and the process's page faults in the last 5 s"
+        );
+    }
+}
+
 impl FrameThread {
+    #[allow(clippy::too_many_arguments)]
     fn spawn(
         front: Arc<StreamFront>,
         mut runner: Runner<Recorder<D3d12Host, plug::AnyEncoder>, Backend<D3d12Host, Bridge>, CpuWaits>,
@@ -286,6 +324,7 @@ impl FrameThread {
         encoded: Option<Arc<vcs_gpu_front::EncodeStats>>,
         card: Option<Arc<CardShared>>,
         desc: Option<Arc<DescRun>>,
+        adapter: Option<IDXGIAdapter3>,
     ) -> Result<Self> {
         let stop = Arc::new(AtomicBool::new(false));
         let s = Arc::clone(&stop);
@@ -294,6 +333,7 @@ impl FrameThread {
             .spawn(move || {
                 let mut said = Instant::now();
                 let mut pushes = 0u64;
+                let mut machine = MachineLine::default();
                 while !s.load(Ordering::Acquire) {
                     if let Some(frame) = front.next_frame(Duration::from_millis(2)) {
                         for q in front.take_queues() {
@@ -330,9 +370,29 @@ impl FrameThread {
                         if let Some(e) = &encoded {
                             tracing::info!("encoded: {e}");
                         }
+                        let null_root_views = vcs_gpu_front::build::null_root_views();
+                        if null_root_views > 0 {
+                            tracing::info!(null_root_views, "root views at address 0 in the last 5 s: no memory named");
+                        }
+                        // The card's memory (local and system, budget and use) and the
+                        // process's page faults: what memory pressure the run is under.
+                        machine.line(adapter.as_ref());
+                        // What guards cost the OS: calls, pages, questions about a page's
+                        // protection (each a page-table walk of its region) and pages noted
+                        // from an answer.
+                        // The longest hold of mem's lock in the last 5 s, and where.
+                        let (held, longest, at) = vcs_mem::shared::holds::take();
+                        tracing::info!(held_ms = held.as_millis(), longest_ms = longest.as_millis(), at = ?at.map(|l| format!("{}:{}", l.file(), l.line())), "mem's lock in the last 5 s");
+                        let g = vcs_mem::win::guard_stats::take();
+                        tracing::info!(calls = g.calls, pages = g.pages, queries = g.queries, query_ms = g.query_ms, query_longest_us = g.query_longest_us, region_mib = g.region_mib, region_largest_mib = g.region_largest_mib, seeded_pages = g.seeded_pages, "guards in the last 5 s");
                         // Card memory behind title memory (tiles mapped for pages in use).
                         if let Some(c) = &card {
                             let n = c.counters();
+                            // Writes into title memory (landings) that went page by page,
+                            // their pages and their questions to the OS: each is slow.
+                            let [slow_writes, slow_pages, slow_queries] = vcs_mem::win::take_write_counts();
+                            // Ranges cut out of submissions where mem maps nothing.
+                            let (cut_ranges, cut_bytes, cut_after_refusal) = vcs_gpu_back::mem_bridge::take_cuts();
                             tracing::info!(
                                 mapped_mib = n.mapped >> 20,
                                 read_back_mib = n.read_back >> 20,
@@ -343,6 +403,12 @@ impl FrameThread {
                                 unlanded_mib = n.unlanded >> 20,
                                 remaps_waited = n.remaps_waited,
                                 remaps_bounded = n.remaps_bounded,
+                                slow_writes,
+                                slow_pages,
+                                slow_queries,
+                                cut_ranges,
+                                cut_bytes,
+                                cut_after_refusal,
                                 "card: title memory mapped"
                             );
                         }
@@ -533,6 +599,11 @@ pub fn run(run: &Run, folder: &RunFolder) -> Result<u32> {
     vcs_hle::modules::lifecycle::wait_for_previous();
     vcs_loader::report_crashes();
     vcs_loader::log_crashes_to(folder.crashes());
+    // `VCSTORE_STACKS` (every thread's stack to stderr at the times listed) and
+    // `VCSTORE_PROFILE` (the busiest threads' stacks sampled, counted into a file):
+    // nothing without them. Their times count from here.
+    vcs_loader::dump_stacks_on_schedule();
+    vcs_loader::profile_on_schedule(|| 0);
     let cfg = vcs_core::Config::load()?;
     if let Some(dir) = cfg.prepare_page_files()? {
         vcs_hle::modules::xmem::use_page_files(dir);
@@ -615,6 +686,7 @@ pub fn run(run: &Run, folder: &RunFolder) -> Result<u32> {
             plugged.encoded.clone(),
             g.card.clone(),
             g.desc.clone(),
+            vcs_res::host::adapter_of(&g.device),
         )?);
     }
     log_seams(run.gpu, mem_what);

@@ -69,6 +69,7 @@ use crate::span::{Addr, Backing, PAGE_64K, PhysSpan, Span};
 /// (`docs/replay-2026-12-01.md`, "Follow-up"); [`Config::BEFORE`] turns them all off, to
 /// measure against what came before them.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(clippy::struct_excessive_bools, reason = "each is a mechanism of its own, measured on or off")]
 pub struct Config {
     /// Epochs (submissions) a block must go without a write before it is armed cold.
     pub quiet_epochs: u64,
@@ -92,6 +93,12 @@ pub struct Config {
     /// ranges that differ are logged with their class and block. Slow (reads of the
     /// card): for finding a missed write, not for measuring.
     pub check_every: u64,
+    /// A landing of many runs holds fresh, besides its runs, the bytes between them on
+    /// which the title and the card agree (one compare over the landed range), in a few
+    /// inserts instead of one per run. Off: one per run. Which bytes are compared
+    /// depends on how the card's writes were cut, so tests that compare two cuttings
+    /// turn it off.
+    pub fresh_by_compare: bool,
 }
 
 impl Config {
@@ -102,6 +109,7 @@ impl Config {
         lazy_s: true,
         keep_hot: true,
         check_every: 0,
+        fresh_by_compare: true,
     };
 
     /// The mechanisms as they were before the three switches (for measuring).
@@ -187,6 +195,55 @@ fn keys_of(phys: PhysSpan) -> impl Iterator<Item = Key> {
     (first..last).map(move |i| (phys.backing, i))
 }
 
+/// A landing of several runs compares the title's bytes between them with the card's
+/// ([`ClassMem::same_as_card`]) only when those are at most this many times the runs'.
+const COMPARE_GAPS: u64 = 4;
+
+/// Each view of `views` (as [`AddressSpace::views_of`] gives them), with the parts of
+/// its physical piece no view before it shows: a byte shown through several views
+/// (aliases) is written once, through the first. Views that show disjoint pieces (a
+/// section mapped in 64 KiB views, one after another) are taken whole, with no map; only
+/// overlapping ones are cut, by piece, never by run.
+fn shown_once(views: &[(Span, PhysSpan)]) -> Vec<(Span, PhysSpan, Vec<Span>)> {
+    let mut by_start: Vec<Span> = views.iter().map(|(_, p)| p.span).collect();
+    by_start.sort_unstable_by_key(|s| s.start);
+    let overlap = by_start.windows(2).any(|w| w[1].start < w[0].end);
+    if !overlap {
+        return views.iter().map(|&(va, p)| (va, p, vec![p.span])).collect();
+    }
+    let mut seen: RangeMap<()> = RangeMap::new();
+    views
+        .iter()
+        .map(|&(va, p)| {
+            let shown = seen.gaps(p.span);
+            seen.insert(p.span, ());
+            #[cfg(test)]
+            ALIAS_MAP_OPS.set(ALIAS_MAP_OPS.get() + 1);
+            (va, p, shown)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`shown_once`]'s map operations on this thread (tests count their own).
+    static ALIAS_MAP_OPS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The blocks the runs `parts` (sorted, disjoint) of `backing` touch, each once, in order:
+/// the runs' blocks come in order, so a block repeats only right after itself.
+fn keys_in_order(backing: Backing, parts: &[Span]) -> Vec<Key> {
+    let mut keys: Vec<Key> = Vec::new();
+    for &p in parts {
+        for key in keys_of(PhysSpan::new(backing, p)) {
+            if keys.last() != Some(&key) {
+                keys.push(key);
+            }
+        }
+    }
+    keys
+}
+
 /// A submission whose writes are not landed yet.
 #[derive(Clone, Debug)]
 struct Pending {
@@ -259,6 +316,12 @@ pub struct MechStats {
     pub check_differing_bytes: u64,
     /// Ranges (pieces of a submission's reads) with differing bytes.
     pub check_differing_ranges: u64,
+    /// Inserts landings made into the fresh map: one per run merged where runs touch,
+    /// or one per part where the title's bytes equal the card's over the landed range.
+    pub fresh_inserts: u64,
+    /// Landings of several runs whose fresh bytes were found by comparing the title's
+    /// with the card's ([`Config::fresh_by_compare`]).
+    pub fresh_by_compare: u64,
 }
 
 impl MechStats {
@@ -527,19 +590,6 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 .map(|(s, ())| s)
                 .collect()
         })
-    }
-
-    /// Leaves `phys` on the card (its bytes are newer there) and closes its blocks.
-    fn leave_on_card(&mut self, phys: PhysSpan) {
-        self.stats.left_on_card += phys.span.len();
-        self.on_card
-            .entry(phys.backing)
-            .or_default()
-            .insert(phys.span, ());
-        for key in keys_of(phys) {
-            self.block(key);
-            self.apply_guard(key);
-        }
     }
 
     /// Lands the bytes left on the card in `phys` (from the card's current copy) and
@@ -976,6 +1026,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     /// Lands `phys` as submission `fence` left it.
     fn land(&mut self, fence: Fence, phys: PhysSpan) -> Result<(), MemError> {
         let t = Instant::now();
+        let before = crate::landing::totals();
         let mut buf = vec![0; buffer_len(&self.title, phys.span.len())];
         self.card.read_back(fence, phys, &mut buf)?;
         self.write_title(phys, &buf)?;
@@ -984,6 +1035,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         self.ranges
             .book_mut()
             .note_copy_out(phys, t.elapsed().as_nanos() as u64);
+        crate::landing::landed(fence, phys, phys.span.len(), &before, t.elapsed());
         Ok(())
     }
 
@@ -1081,10 +1133,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                     let changed = self.card.changed(sub.fence, piece)?;
                     self.stats.unchanged +=
                         span.len() - changed.iter().map(|s| s.len()).sum::<u64>();
-                    for part in changed {
-                        let part = PhysSpan::new(target.backing, part);
-                        self.land_or_leave(sub.fence, part, named)?;
-                    }
+                    self.land_or_leave_parts(sub.fence, piece, &changed, named)?;
                 }
             }
             self.card.release(sub.fence);
@@ -1092,34 +1141,311 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         Ok(())
     }
 
-    /// Lands what a card write changed in `phys`, or leaves it on the card: card-only
-    /// bytes, and S bytes of a named write with [`Config::lazy_s`].
-    fn land_or_leave(&mut self, fence: Fence, phys: PhysSpan, named: bool) -> Result<(), MemError> {
-        let mut at = phys.span.start;
-        for (p, r) in self.ranges.book().records(phys) {
-            if p.span.start > at {
-                self.land(
-                    fence,
-                    PhysSpan::new(phys.backing, Span::new(at, p.span.start)),
-                )?;
-            }
-            if r.class == Class::G {
-                self.leave_on_card(p);
-            } else if named && r.class == Class::S && self.lazy_s_in(p) {
-                self.stats.left_on_card_s += p.span.len();
-                self.leave_on_card(p);
-            } else {
-                self.land(fence, p)?;
-            }
-            at = p.span.end;
+    /// Lands what a card write changed in `outer` (the runs `parts`, sorted, disjoint),
+    /// or leaves it on the card (card-only bytes, and S bytes of a named write with
+    /// [`Config::lazy_s`]), all at once: one look at the classes over `outer`, the runs
+    /// to leave on the card left together, the runs to land landed together
+    /// ([`land_parts`](Self::land_parts)). A submission can leave a million runs of two
+    /// bytes in one buffer; one landing each held `mem`'s lock for seconds.
+    fn land_or_leave_parts(&mut self, fence: Fence, outer: PhysSpan, parts: &[Span], named: bool) -> Result<(), MemError> {
+        if parts.is_empty() {
+            return Ok(());
         }
-        if at < phys.span.end {
-            self.land(
-                fence,
-                PhysSpan::new(phys.backing, Span::new(at, phys.span.end)),
-            )?;
+        let began = Instant::now();
+        let records = self.ranges.book().records(outer);
+        let mut land: Vec<Span> = Vec::with_capacity(parts.len());
+        let mut leave: Vec<Span> = Vec::new();
+        // Runs landed with no record over them, and by class (in `Class::ALL`'s order).
+        let mut landed_none = 0u64;
+        let mut landed_by = [0u64; Class::ALL.len()];
+        let class_index = |c: Class| Class::ALL.iter().position(|&a| a == c).unwrap_or(0);
+        let mut lazy: Vec<Option<bool>> = vec![None; records.len()];
+        let mut r = 0;
+        let mut i = 0;
+        while i < parts.len() {
+            let part = parts[i];
+            while r < records.len() && records[r].0.span.end <= part.start {
+                r += 1;
+            }
+            // The runs from this one on that one record holds whole, or that lie before
+            // the next record: taken together, one decision for all of them.
+            let next = records.get(r).map(|(p, _)| p.span);
+            let group_end = match next {
+                None => u64::MAX,
+                Some(p) if p.start >= part.end => p.start,
+                Some(p) if p.start <= part.start && part.end <= p.end => p.end,
+                Some(_) => 0,
+            };
+            if group_end != 0 {
+                let j = i + parts[i..].partition_point(|q| q.end <= group_end);
+                let group = &parts[i..j];
+                match next.filter(|p| p.start <= part.start) {
+                    None => {
+                        land.extend_from_slice(group);
+                        landed_none += group.len() as u64;
+                    }
+                    Some(p) => {
+                        let class = records[r].1.class;
+                        let stays = class == Class::G
+                            || (named
+                                && class == Class::S
+                                && *lazy[r].get_or_insert_with(|| self.lazy_s_in(PhysSpan::new(outer.backing, p))));
+                        if stays {
+                            if class == Class::S {
+                                self.stats.left_on_card_s += group.iter().map(|q| q.len()).sum::<u64>();
+                            }
+                            leave.extend_from_slice(group);
+                        } else {
+                            land.extend_from_slice(group);
+                            landed_by[class_index(class)] += group.len() as u64;
+                        }
+                    }
+                }
+                i = j;
+                continue;
+            }
+            // A run across a record's edge: cut at the records.
+            let mut at = part.start;
+            let mut k = r;
+            while at < part.end {
+                while k < records.len() && records[k].0.span.end <= at {
+                    k += 1;
+                }
+                let Some((p, rec)) = records.get(k).filter(|(p, _)| p.span.start < part.end) else {
+                    // No record over the rest: landed.
+                    land.push(Span::new(at, part.end));
+                    landed_none += 1;
+                    break;
+                };
+                if p.span.start > at {
+                    land.push(Span::new(at, p.span.start));
+                    landed_none += 1;
+                    at = p.span.start;
+                    continue;
+                }
+                let piece = Span::new(at, part.end.min(p.span.end));
+                let stays = rec.class == Class::G
+                    || (named && rec.class == Class::S && *lazy[k].get_or_insert_with(|| self.lazy_s_in(*p)));
+                if stays {
+                    if rec.class == Class::S {
+                        self.stats.left_on_card_s += piece.len();
+                    }
+                    leave.push(piece);
+                } else {
+                    land.push(piece);
+                    landed_by[class_index(rec.class)] += 1;
+                }
+                at = piece.end;
+            }
+            i += 1;
         }
-        Ok(())
+        let landed_by: Vec<(String, u64)> = (landed_none > 0)
+            .then(|| ("none".to_owned(), landed_none))
+            .into_iter()
+            .chain(
+                Class::ALL
+                    .iter()
+                    .zip(landed_by)
+                    .filter(|&(_, n)| n > 0)
+                    .map(|(c, n)| (format!("{c:?}"), n)),
+            )
+            .collect();
+        let sorted = began.elapsed();
+        let left = leave.len() as u64;
+        self.leave_on_card_parts(outer.backing, &leave);
+        let (before, fresh_before) = (crate::landing::totals(), self.stats.fresh_inserts);
+        let t_land = Instant::now();
+        let landed = self.land_parts(fence, outer.backing, &land);
+        let land_took = t_land.elapsed();
+        let d = crate::landing::totals().since(&before);
+        crate::landing::note_target(crate::landing::TargetNote {
+            fence: fence.0,
+            phys: outer,
+            named,
+            runs: parts.len() as u64,
+            bytes: parts.iter().map(|p| p.len()).sum(),
+            landed: landed_by,
+            left,
+            us: began.elapsed().as_micros() as u64,
+            sort_us: sorted.as_micros() as u64,
+            land_us: land_took.as_micros() as u64,
+            window_runs: d.window_runs,
+            os_writes: d.os_writes,
+            fresh_inserts: self.stats.fresh_inserts - fresh_before,
+        });
+        landed
+    }
+
+    /// Leaves runs of `backing` on the card (newer there than in title memory): each
+    /// block's guard looked at once.
+    fn leave_on_card_parts(&mut self, backing: Backing, parts: &[Span]) {
+        if parts.is_empty() {
+            return;
+        }
+        let m = self.on_card.entry(backing).or_default();
+        for &p in parts {
+            self.stats.left_on_card += p.len();
+            m.insert(p, ());
+        }
+        for key in keys_in_order(backing, parts) {
+            self.block(key);
+            self.apply_guard(key);
+        }
+    }
+
+    /// Lands the runs `parts` (sorted, disjoint) of `backing` as submission `fence` left
+    /// them, together: one read-back over them, one look at the views showing them, each
+    /// page of title memory opened once for all its runs ([`TitleMemory::write_runs`]),
+    /// one look at each block's guard, the bookkeeping by runs merged where they touch.
+    /// Only the runs' bytes are written: the title's stores in between stay.
+    fn land_parts(&mut self, fence: Fence, backing: Backing, parts: &[Span]) -> Result<(), MemError> {
+        let (Some(first), Some(last)) = (parts.first(), parts.last()) else {
+            return Ok(());
+        };
+        let t = Instant::now();
+        let before = crate::landing::totals();
+        let over = PhysSpan::new(backing, Span::new(first.start, last.end));
+        let mut buf = vec![0; buffer_len(&self.title, over.span.len())];
+        self.card.read_back(fence, over, &mut buf)?;
+        // Newer than anything left on the card there (before the write: the fresh marking
+        // looks at what stays on the card).
+        if let Some(m) = self.on_card.get_mut(&backing)
+            && m.overlaps(over.span)
+        {
+            for &p in parts {
+                m.remove(p);
+            }
+        }
+        let written = self.write_title_parts(over, &buf, parts);
+        for key in keys_in_order(backing, parts) {
+            self.apply_guard(key);
+        }
+        let ns = t.elapsed().as_nanos() as u64;
+        self.ranges.book_mut().note_copy_out_parts(backing, parts, ns);
+        let bytes = parts.iter().map(|p| p.len()).sum();
+        crate::landing::landed(fence, over, bytes, &before, t.elapsed());
+        written
+    }
+
+    /// [`write_title`](Self::write_title) of the runs `parts` of `over` (`buf` holds
+    /// `over`'s bytes), once per physical byte through the views that show it; the runs
+    /// go to the title side together. Every run is tried; the first error is returned.
+    fn write_title_parts(&mut self, over: PhysSpan, buf: &[u8], parts: &[Span]) -> Result<(), MemError> {
+        let views = self.space.views_of(over);
+        let mut runs: Vec<(Addr, PhysSpan, &[u8])> = Vec::with_capacity(parts.len());
+        for (va, piece, shown) in shown_once(&views) {
+            for g in shown {
+                // The runs inside this part of the view (`parts` is sorted).
+                let from = parts.partition_point(|p| p.end <= g.start);
+                for &part in parts[from..].iter().take_while(|p| p.start < g.end) {
+                    let Some(part) = part.intersect(g) else { continue };
+                    let at = va.start + (part.start - piece.span.start);
+                    let bytes = part_of(buf, (part.start - over.span.start) as usize, part.len());
+                    runs.push((at, PhysSpan::new(over.backing, part), bytes));
+                }
+            }
+        }
+        if !runs.is_sorted_by_key(|r| r.0) {
+            runs.sort_by_key(|r| r.0);
+        }
+        let result = self.title.write_runs(&runs);
+        let asked: u64 = parts.iter().map(|p| p.len()).sum();
+        let landed: u64 = runs.iter().map(|r| r.1.span.len()).sum();
+        // What landed, merged where runs touch.
+        let mut merged: Vec<Span> = Vec::new();
+        let mut phys: Vec<Span> = runs.iter().map(|r| r.1.span).collect();
+        if !phys.is_sorted_by_key(|s| s.start) {
+            phys.sort_by_key(|s| s.start);
+        }
+        for s in phys {
+            match merged.last_mut() {
+                Some(m) if m.end == s.start => m.end = s.end,
+                _ => merged.push(s),
+            }
+        }
+        let same = if merged.len() > 1 && self.cfg.fresh_by_compare {
+            self.same_as_card(over, buf, landed, merged.len())
+        } else {
+            None
+        };
+        if let Some(same) = same {
+            // The runs, and the bytes between them the title and the card agree on: a few
+            // inserts instead of one per run.
+            self.stats.fresh_inserts += same.len() as u64;
+            self.stats.fresh_by_compare += 1;
+            for s in same {
+                self.make_fresh(PhysSpan::new(over.backing, s));
+            }
+        } else {
+            self.stats.fresh_inserts += merged.len() as u64;
+            for s in merged {
+                self.make_fresh(PhysSpan::new(over.backing, s));
+            }
+        }
+        self.stats.bytes_out += landed;
+        self.stats.unlandable += asked.saturating_sub(landed);
+        result
+    }
+
+    /// The parts of `over` where the title's bytes, read once through one view showing
+    /// all of it, equal `buf`, the card's copy as the landing's submission left it: the
+    /// runs just landed, and the bytes between them that the card did not change and the
+    /// title did not store to meanwhile (the card's copy there is what was copied in).
+    /// Byte by byte, so the result does not depend on how the card's writes were cut.
+    /// Bytes a later write in flight or bytes left on the card cover are left out (the
+    /// card's copy there is not `buf`, or will not be).
+    ///
+    /// `None` (one insert per run instead) when the sides carry no bytes, no one view
+    /// shows all of `over`, the read fails, the gaps are more than [`COMPARE_GAPS`] times
+    /// the runs' bytes (the read would cost more than it saves), or the parts would be no
+    /// fewer than the `runs` merged runs.
+    fn same_as_card(&mut self, over: PhysSpan, buf: &[u8], landed: u64, runs: usize) -> Option<Vec<Span>> {
+        const CHUNK: usize = 64;
+        let len = over.span.len();
+        if buf.len() as u64 != len || len == 0 || len - landed.min(len) > COMPARE_GAPS * landed {
+            return None;
+        }
+        let va = self
+            .space
+            .views_of(over)
+            .into_iter()
+            .find(|(_, p)| p.span == over.span)
+            .map(|(va, _)| va.start)?;
+        let mut title = vec![0; buf.len()];
+        self.title.read(va, over, &mut title).ok()?;
+        // Not fresh: bytes that differ, and those a later write or the card still holds.
+        let mut not: RangeMap<()> = RangeMap::new();
+        if let Some(m) = self.in_flight.get(&over.backing) {
+            for (s, _) in m.overlapping(over.span) {
+                not.insert(s, ());
+            }
+        }
+        for s in self.on_card_parts(over) {
+            not.insert(s, ());
+        }
+        let mut differ: Vec<Span> = Vec::new();
+        for (k, (t, c)) in title.chunks(CHUNK).zip(buf.chunks(CHUNK)).enumerate() {
+            if t == c {
+                continue;
+            }
+            for (i, _) in t.iter().zip(c).enumerate().filter(|(_, (a, b))| a != b) {
+                let at = over.span.start + (k * CHUNK + i) as u64;
+                match differ.last_mut() {
+                    Some(d) if d.end == at => d.end = at + 1,
+                    _ => {
+                        if differ.len() >= runs {
+                            return None;
+                        }
+                        differ.push(Span::new(at, at + 1));
+                    }
+                }
+            }
+        }
+        for d in differ {
+            not.insert(d, ());
+        }
+        let same = not.gaps(over.span);
+        (same.len() < runs).then_some(same)
     }
 
     /// Whether S bytes a named card write left in `phys` stay on the card.
@@ -1509,6 +1835,10 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
 
     fn fault(&mut self, at: Addr, write: bool) -> Result<bool, MemError> {
         Self::fault(self, at, write)
+    }
+
+    fn maps(&self, span: Span) -> Option<bool> {
+        Some(self.space.resolve(span).is_ok())
     }
 
     fn interpreted_written(&mut self, within: Span) -> Option<Vec<Span>> {
@@ -2186,6 +2516,146 @@ mod tests {
         assert_eq!(st.checks, 4);
         assert_eq!(st.check_differing_ranges, 1);
         assert!(st.check_differing_bytes > 0 && st.check_differing_bytes <= 0x40);
+    }
+
+    /// A card write changed every other two bytes of a buffer (as an unnamed write that
+    /// leaves a million such runs): the bytes between the runs are the card's still, so
+    /// the landing holds the range fresh with one insert, not one per run. A title store
+    /// in flight to bytes the card left alone keeps those out of it (two inserts).
+    #[test]
+    fn a_landing_whose_gaps_match_the_card_is_fresh_in_few_inserts() {
+        for store in [false, true] {
+            let mut m = FakeClassMem::fake(Config {
+                lazy_s: false,
+                ..Config::default()
+            });
+            m.card_mut().touch_stride = 2;
+            let block = s(0x10 * P, 0x11 * P);
+            let buf = s(block.start, block.start + 0x1000);
+            m.reserve(block).unwrap();
+            m.section_created(1, P).unwrap();
+            m.map_view(block, 1, 0, Protection::READ_WRITE).unwrap();
+            m.set_attrs(
+                block,
+                Attrs {
+                    gpu: GpuAccess::ReadWrite,
+                    ..Attrs::default()
+                },
+            )
+            .unwrap();
+            m.cpu_write(buf, 100).unwrap();
+            // Unnamed: S, landed in full after the fence.
+            m.submit_with_unnamed(
+                &Submission {
+                    fence: Fence(1),
+                    writes: vec![buf],
+                    ..Submission::default()
+                },
+                &[buf],
+            )
+            .unwrap();
+            if store {
+                // Bytes 2..4: a run the card does not touch.
+                m.cpu_write(s(buf.start + 2, buf.start + 4), 200).unwrap();
+            }
+            let before = m.stats();
+            m.retire(Fence(1)).unwrap();
+            let st = m.stats();
+            let phys = |a, b| PhysSpan::new(Backing::Section(1), s(a, b));
+            assert_eq!(st.bytes_out - before.bytes_out, 0x800, "every other two bytes landed");
+            let inserts = st.fresh_inserts - before.fresh_inserts;
+            assert_eq!(st.fresh_by_compare - before.fresh_by_compare, 1);
+            if store {
+                assert_eq!(inserts, 2, "around the title's store");
+                assert!(!m.is_fresh(phys(2, 4)), "the title's store is not the card's");
+                assert!(m.is_fresh(phys(0, 2)) && m.is_fresh(phys(4, 6)));
+            } else {
+                assert_eq!(inserts, 1, "one insert for the landing");
+                assert!(m.is_fresh(phys(0, 0xffe)), "from the first run to the end of the last");
+            }
+        }
+    }
+
+    /// A card write into a section the title sees through `views` (each `(address,
+    /// section offset, length)`), every other `stride` bytes changed: what `mem` and the
+    /// oracle hold after its landing, `mem`'s bytes landed, and the alias map's operations.
+    fn land_through_views(views: &[(u64, u64, u64)], write: Span, stride: u64) -> (bool, u64, u64) {
+        use crate::replay::Harness;
+        let mut m = FakeClassMem::fake(Config {
+            lazy_s: false,
+            ..Config::default()
+        });
+        let mut o = FakeAlwaysCopy::fake();
+        m.card_mut().touch_stride = stride;
+        o.card_mut().touch_stride = stride;
+        let section_len = views.iter().map(|v| v.1 + v.2).max().unwrap();
+        let rw = Attrs {
+            gpu: GpuAccess::ReadWrite,
+            ..Attrs::default()
+        };
+        for x in [&mut m as &mut dyn Harness, &mut o as &mut dyn Harness] {
+            x.section_created(1, section_len).unwrap();
+            for &(at, offset, len) in views {
+                x.reserve(s(at, at + len)).unwrap();
+                x.map_view(s(at, at + len), 1, offset, Protection::READ_WRITE).unwrap();
+                x.set_attrs(s(at, at + len), rw).unwrap();
+            }
+            x.cpu_write(write, 100).unwrap();
+            x.submit_unnamed_writes(
+                &Submission {
+                    fence: Fence(1),
+                    writes: vec![write],
+                    ..Submission::default()
+                },
+                &[write],
+            )
+            .unwrap();
+            x.retire(Fence(1)).unwrap();
+        }
+        let ops = ALIAS_MAP_OPS.get();
+        let same = m.peek_all() == o.peek_all();
+        (same, m.stats().bytes_out, ops)
+    }
+
+    /// A section shown through sixteen 64 KiB views one after another (as the HLE maps
+    /// them) is no alias: a landing of 131,072 runs over all of it takes each view whole,
+    /// with no map, and lands what the oracle lands.
+    #[test]
+    fn adjacent_views_land_without_an_alias_map() {
+        let views: Vec<(u64, u64, u64)> = (0..16).map(|i| (0x100 * P + i * P, i * P, P)).collect();
+        let before = ALIAS_MAP_OPS.get();
+        let (same, bytes_out, ops) = land_through_views(&views, s(0x100 * P, 0x110 * P), 4);
+        assert!(same, "the title's bytes are the oracle's");
+        assert_eq!(bytes_out, 8 * P, "every other four bytes, once");
+        assert_eq!(ops - before, 0, "no alias map");
+    }
+
+    /// Two views of the same 64 KiB of a section (aliases): the card's write through one
+    /// lands once per physical byte, the map cut by view, not by run.
+    #[test]
+    fn aliased_views_land_each_byte_once_cut_by_view() {
+        let views = [(0x100 * P, 0, P), (0x200 * P, 0, P), (0x101 * P, P, P)];
+        let before = ALIAS_MAP_OPS.get();
+        let (same, bytes_out, ops) = land_through_views(&views, s(0x100 * P, 0x100 * P + 0x8000), 2);
+        assert!(same, "the title's bytes are the oracle's, through both views");
+        assert_eq!(bytes_out, 0x4000, "once per physical byte");
+        assert_eq!(ops - before, 2, "one operation for each of the two views showing it");
+    }
+
+    /// The blocks a landing's runs touch, each once and in order, however many runs
+    /// fall in each and whether a run crosses into the next block.
+    #[test]
+    fn a_landing_s_blocks_come_once_each() {
+        let b = Backing::Section(1);
+        let parts: Vec<Span> = (0..0x300).map(|i| s(i * 0x100, i * 0x100 + 2)).collect();
+        let mut with_edge = parts.clone();
+        with_edge.push(s(3 * P - 1, 3 * P + 1));
+        with_edge.push(s(5 * P + 4, 5 * P + 8));
+        assert_eq!(keys_in_order(b, &parts), vec![(b, 0), (b, 1), (b, 2)]);
+        assert_eq!(
+            keys_in_order(b, &with_edge),
+            vec![(b, 0), (b, 1), (b, 2), (b, 3), (b, 5)]
+        );
     }
 
     /// A check falls due every `check_every` submissions and is taken by the first from

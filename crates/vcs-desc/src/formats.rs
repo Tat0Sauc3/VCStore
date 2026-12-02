@@ -357,6 +357,22 @@ pub fn castable_formats(format: u32) -> Vec<u32> {
     (1..=115).filter(|&f| f != format && castable_bits(f) == bits).collect()
 }
 
+/// The format a typed unordered-access view of DXGI format `format` is made in: the
+/// linear twin of an 8-bit sRGB colour format, the format itself otherwise. D3D12 takes no
+/// sRGB format for unordered access; the twin is in the same family (and so in the
+/// resource's castable formats), and stores the shader's values unconverted.
+/// Block-compressed sRGB formats are left as they are: no block format takes unordered
+/// access, and the check refuses them by name.
+#[must_use]
+pub const fn uav_format(format: u32) -> u32 {
+    match format {
+        dxgi::R8G8B8A8_UNORM_SRGB => dxgi::R8G8B8A8_UNORM,
+        dxgi::B8G8R8A8_UNORM_SRGB => dxgi::B8G8R8A8_UNORM,
+        dxgi::B8G8R8X8_UNORM_SRGB => dxgi::B8G8R8X8_UNORM,
+        f => f,
+    }
+}
+
 /// The typed format a view of a typeless format reads with when it names none (the
 /// texture layout library describes textures by their resource format, often typeless):
 /// the family's float or unsigned-normalised member; the format itself if typed.
@@ -370,6 +386,20 @@ pub const fn typed(format: u32) -> u32 {
         53 => 56,
         90 => 87,
         92 => 88,
+        _ => format,
+    }
+}
+
+/// The typed format a depth view of a typeless format is made in: the family's depth
+/// member (a depth-stencil view of a typeless format is refused by D3D12); the format
+/// itself if it has none.
+#[must_use]
+pub const fn depth_typed(format: u32) -> u32 {
+    match format {
+        19 => 20,
+        39 => 40,
+        44 => 45,
+        53 => 55,
         _ => format,
     }
 }
@@ -613,5 +643,38 @@ mod tests {
             gpu_format(dxgi::X24_TYPELESS_G8_UINT)
         );
         assert_eq!(gpu_format(dxgi::X16_TYPELESS_G8_UINT).map(|g| g.plane), Some(1));
+    }
+
+    /// A target view of a typeless format is made in a typed member of its family: the
+    /// colour member for a render target, the depth member for a depth view.
+    #[test]
+    fn target_views_of_typeless_formats_are_typed() {
+        for f in [27u32, 39, 44, 19, 53, 9, 23] {
+            assert!(typeless(f));
+            assert!(!typeless(typed(f)) && family(typed(f)) == family(f), "{f}");
+        }
+        for (f, d) in [(39u32, dxgi::D32_FLOAT), (44, dxgi::D24_UNORM_S8_UINT), (19, 20), (53, 55)] {
+            assert_eq!(depth_typed(f), d);
+            assert_eq!(family(d), family(f));
+        }
+        assert_eq!(depth_typed(dxgi::D32_FLOAT), dxgi::D32_FLOAT);
+    }
+
+    /// An unordered-access view of an sRGB colour format is made in its linear twin, of
+    /// the same family and castable set; every other format is kept.
+    #[test]
+    fn unordered_access_takes_the_linear_twin_of_srgb() {
+        for (srgb, linear) in [
+            (dxgi::R8G8B8A8_UNORM_SRGB, dxgi::R8G8B8A8_UNORM),
+            (dxgi::B8G8R8A8_UNORM_SRGB, dxgi::B8G8R8A8_UNORM),
+            (dxgi::B8G8R8X8_UNORM_SRGB, dxgi::B8G8R8X8_UNORM),
+        ] {
+            assert_eq!(uav_format(srgb), linear);
+            assert_eq!(family(srgb), family(linear));
+            assert_eq!(castable_bits(srgb), castable_bits(linear));
+        }
+        for f in [dxgi::R8G8B8A8_UNORM, dxgi::BC1_UNORM_SRGB, dxgi::BC7_UNORM_SRGB, dxgi::R32_TYPELESS, 0] {
+            assert_eq!(uav_format(f), f);
+        }
     }
 }
