@@ -102,8 +102,21 @@ struct Presenting {
     screen: Screen<SwapChain>,
     /// The frames to capture, until a chain takes them.
     sink: Option<Box<dyn CaptureSink>>,
-    /// The chain's buffers: the render size.
-    size: (u32, u32),
+    /// The chain's buffers: `--size`, or `None`: the title's first plane's.
+    size: Option<(u32, u32)>,
+}
+
+/// The size a new swap chain is made at: the one asked for (`--size`), else the
+/// title's plane's (its picture shown one to one, not scaled into another size
+/// first and stretched again to the window), else 1920x1080.
+fn chain_size(asked: Option<(u32, u32)>, plane: Option<(u64, u32)>) -> (u32, u32) {
+    asked
+        .or_else(|| {
+            plane
+                .and_then(|(w, h)| Some((u32::try_from(w).ok()?, h)))
+                .filter(|&(w, h)| (64..=16384).contains(&w) && (64..=16384).contains(&h))
+        })
+        .unwrap_or((1920, 1080))
 }
 
 /// The presenter, shared so the chain can be closed (not dropped) at the end.
@@ -121,7 +134,13 @@ impl Presenter<D3d12Host> for SharedChain {
             }
         }
         let made = screen.chain(window, |hwnd| {
-            let mut chain = SwapChain::new(host, queue, HWND(hwnd as *mut _), size.0, size.1, DXGI_FORMAT_R8G8B8A8_UNORM)?;
+            let plane = planes.first().and_then(|p| host.resource(p.sub.resource)).map(|r| {
+                // SAFETY: a resource of the host's.
+                let d = unsafe { r.GetDesc() };
+                (d.Width, d.Height)
+            });
+            let (w, h) = chain_size(*size, plane);
+            let mut chain = SwapChain::new(host, queue, HWND(hwnd as *mut _), w, h, DXGI_FORMAT_R8G8B8A8_UNORM)?;
             chain.set_capture(sink.take());
             Ok::<_, vcs_gpu_back::HostError>(chain)
         });
@@ -644,6 +663,18 @@ mod tests {
     use vcs_gpu_back::{Host, HostKind, HostPriority};
     use windows::Win32::UI::WindowsAndMessaging::{DestroyWindow, SWP_NOMOVE, SWP_NOZORDER, SetWindowPos};
 
+    /// Without `--size` the chain is made at the title's plane's size (a 4K plane
+    /// is shown one to one, not halved to 1920x1080 and stretched back); `--size`
+    /// wins; a plane of no usable size falls back to 1920x1080.
+    #[test]
+    fn the_chain_is_made_at_the_titles_plane_size_unless_asked() {
+        assert_eq!(chain_size(None, Some((3840, 2160))), (3840, 2160));
+        assert_eq!(chain_size(Some((1280, 720)), Some((3840, 2160))), (1280, 720));
+        assert_eq!(chain_size(None, None), (1920, 1080));
+        assert_eq!(chain_size(None, Some((1, 1))), (1920, 1080));
+        assert_eq!(chain_size(None, Some((u64::from(u32::MAX) + 1, 2160))), (1920, 1080));
+    }
+
     /// `--series-s` reaches every crate that answers by the console: gpu-back's fills
     /// tile with the Series S pipes, as the HLE's layouts do; Series X again without it.
     #[test]
@@ -684,7 +715,7 @@ mod tests {
         let shared = Arc::new(Mutex::new(Presenting {
             screen: Screen::default(),
             sink: Some(Box::new(Keep(Arc::clone(&kept)))),
-            size: (64, 32),
+            size: Some((64, 32)),
         }));
         let mut presenter = SharedChain(Arc::clone(&shared));
         assert_eq!(vcs_hle::modules::lifecycle::title_window(), None, "no window of the title's yet");

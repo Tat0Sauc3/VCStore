@@ -15,7 +15,8 @@ options of run:
   --no-gpu          no device, no window, no back end: the loader, the HLE and mem only
   --warp            the WARP software device instead of the card
   --debug-layer     the Direct3D 12 debug layer
-  --size <W>x<H>    the window's size (default 1920x1080)
+  --size <W>x<H>    the swap chain's size (default: the size of the title's first
+                    presented plane, so its picture is shown without scaling)
   --mem-oracle      mem copies every range a submission reads, every time (always
                     copy, the reference the classes are checked against): a diagnostic
 
@@ -42,7 +43,8 @@ pub struct Run {
     pub gpu: bool,
     pub warp: bool,
     pub debug_layer: bool,
-    pub size: (u32, u32),
+    /// The swap chain's size; `None`: the title's first presented plane's.
+    pub size: Option<(u32, u32)>,
     /// `mem` is "always copy" instead of the classes.
     pub mem_oracle: bool,
 }
@@ -83,7 +85,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         gpu: true,
         warp: false,
         debug_layer: false,
-        size: (1920, 1080),
+        size: None,
         mem_oracle: false,
     };
     let mut exe = None;
@@ -107,7 +109,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                 };
             }
             "--size" => {
-                run.size = size(it.next().ok_or("--size needs <W>x<H>")?)?;
+                run.size = Some(size(it.next().ok_or("--size needs <W>x<H>")?)?);
             }
             flag if flag.starts_with("--") => return Err(format!("unknown option {flag}")),
             path if exe.is_none() => exe = Some(PathBuf::from(path)),
@@ -139,12 +141,13 @@ mod tests {
         assert_eq!(r.exe, PathBuf::from(r"D:\t\Game.exe"));
         assert!(r.series_s && !r.gpu && !r.strict && !r.warp && !r.mem_oracle);
         assert_eq!(r.unimplemented, Unimplemented::Trap);
-        assert_eq!(r.size, (1280, 720));
+        assert_eq!(r.size, Some((1280, 720)));
         assert_eq!(r.title_args, ["-a", "--b"]);
         let Ok(Command::Run(r)) = parse(&args(&["run", "--mem-oracle", "a"])) else {
             panic!("a run");
         };
         assert!(r.mem_oracle);
+        assert_eq!(r.size, None, "no --size: the chain follows the title's plane");
         assert!(parse(&args(&["run"])).is_err());
         assert!(parse(&args(&["run", "a", "b"])).is_err());
         assert!(parse(&args(&["run", "--size", "10x10", "a"])).is_err());
