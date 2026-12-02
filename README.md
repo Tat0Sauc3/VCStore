@@ -26,7 +26,7 @@ Milestone A, in progress. Measured on an RTX 4090 ([progress](docs/progress.md))
 | Command lists | `vcs-gpu-front` | Decodes list calls into works; Direct3D 12 encoder |
 | Work graph | `vcs-graph` | Segments between memory waits, built on worker threads |
 | Memory model | `vcs-mem` | Six classes per address range; moves only what each needs |
-| Descriptors | `vcs-desc` | Console descriptors on the host's view heap |
+| Descriptors | `vcs-desc` | Host views and samplers; opt-in fenced ring for finite tables and bounded one-view root SRV/UAVs |
 | Shaders | `vcs-shader` | RDNA2 programs to DXIL, wave64 on 32-lane cards |
 | Resources | `vcs-formats`, `vcs-res`, `vcs-pipeline` | Textures, formats, pipelines and their caches |
 | Back end | `vcs-gpu-back` | Direct3D 12 queues, barriers, landing, pacing, presentation |
@@ -38,6 +38,7 @@ Each part in detail: [docs/architecture.md](docs/architecture.md).
 **Next:**
 
 - Measure the read-only textures' check on its worker in a longer boot.
+- Validate the off-by-default descriptor-table ring on 8 GB and higher-memory cards.
 - The title's samplers on the host (tables past the direct region are done: boot 82 skips 1 work).
 - On the submission path: decode lists off the title's thread, copy
   stagings with wide stores, split large segments across workers.
@@ -58,6 +59,15 @@ cargo test --workspace --locked
 Paths go in `vcstore.toml` (see `vcstore.example.toml`); each run logs to
 `%LOCALAPPDATA%\vcstore\runs\<date-time>`. Switches and diagnostics:
 [docs/switches.md](docs/switches.md).
+For an opt-in A/B run, build release and use your own executable path:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\descriptor-ring-test.ps1 -TitlePath "<your executable>" -Ring off
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\descriptor-ring-test.ps1 -TitlePath "<your executable>" -Ring on
+```
+
+Press A at the menu and close the window when done. Each run prints and saves a
+sanitized summary; share only `descriptor-ring-report.txt`, not the run folder.
 
 ## How it works
 

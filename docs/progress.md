@@ -132,7 +132,9 @@ The README's "Next" in full, as it stood when the README was shortened:
   `VCSTORE_TRACE_ADDR=<address>:<bytes>` follows every GPU-side write of
   those bytes from its list call to what a CPU load sees, and a label a
   later write in flight covered now lands when its queue passes it.
-- Then descriptor tables past the direct region.
+- Validate the opt-in descriptor-table ring (`VCSTORE_DESCRIPTOR_TABLE_RING=1`)
+  on additional cards; upstream #71's Series X device run is recorded in
+  `docs/architecture.md`. No title run has been made with this switch added.
 - Diagnostics, off by default: `VCSTORE_SAMPLE=1` (the main thread sampled
   every millisecond), `VCSTORE_TRACE_IMPORTS=1` (5 s of the title's imports
   from a movie's pause), `VCSTORE_WATCH_WAITED=1`. All switches:

@@ -26,18 +26,21 @@
 //!   heap, the heap is read whole at every check.
 //!
 //! - **Tables outside the direct region** (the title's heap has more slots than the host's
-//!   heap mirrors in place): when the encoder records a work that binds one, its entries
+//!   heap mirrors in place): with `VCSTORE_DESCRIPTOR_TABLE_RING=1`, when the encoder
+//!   records a work that binds a finite table, its entries
 //!   are read from title memory (as they are at recording, which is after the title's
 //!   own submission of the work), checked and made into host views as the direct ones
 //!   are, in a run of the host heap's ring (`vcs_desc::DescHeap::table_held`); the work
-//!   binds the table at the run's offset. As many entries as the programs' ranges say
-//!   (`vcs_gpu_front::binding::TableAsk`), else [`TABLE_CAP`] (counted: "capped"). The
+//!   binds the table at the run's offset. Only exact, finite extents from the programs'
+//!   ranges (`vcs_gpu_front::binding::TableAsk`) are relocated; unknown or unbounded
+//!   tables stay skipped. The
 //!   run is held until the list's submission is known: the segment carries the hold
 //!   (`MemUse::tables`), [`DescBridge`] gives it the submission's fence, and the lander's
 //!   landed prefix frees it ([`DescRun::retire`]). A table with the same entries made
 //!   recently is bound again instead.
-//! - **One-view tables for root views** (a root read-only or read-write view the host
-//!   binds as a table, whose size bounds the shader's accesses): a raw view of the title
+//! - **One-view tables for root views** (with the switch on, a root read-only or
+//!   read-write view the host binds as a table, whose size bounds the shader's accesses):
+//!   a raw view of the title
 //!   resource holding the address, from it (or from the 16 bytes below, for a biased
 //!   one) to the resource's end, in a run of the same ring ([`DescRun::root_table`]).
 //!
@@ -63,9 +66,39 @@ use windows::Win32::Graphics::Direct3D12::{D3D12_GPU_DESCRIPTOR_HANDLE, ID3D12De
 /// Staging views (made once per content, copied into the visible heap).
 const STAGING: u32 = 1 << 18;
 
-/// Entries a table outside the direct region is made with when its programs' ranges do
-/// not say how many they read (a range not declared, or unbounded).
-pub const TABLE_CAP: u32 = 64;
+/// Whether the opt-in table path is enabled for this run. Off by default while the
+/// descriptor ring is validated on more cards; unset and values other than `1` keep
+/// tables past the direct region and one-view root tables skipped.
+fn descriptor_table_ring_enabled() -> bool {
+    descriptor_table_ring_enabled_from(
+        std::env::var("VCSTORE_DESCRIPTOR_TABLE_RING").ok().as_deref(),
+    )
+}
+
+fn descriptor_table_ring_enabled_from(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+fn check_ring_enabled(enabled: bool, missing: &'static str) -> Result<(), Skip> {
+    if enabled {
+        Ok(())
+    } else {
+        Err(Skip::Missing(missing))
+    }
+}
+
+fn check_table_ring_request(enabled: bool, ask: &TableAsk) -> Result<(), Skip> {
+    check_ring_enabled(
+        enabled,
+        "a descriptor table outside the direct region of the title's view heap",
+    )?;
+    if !ask.exact {
+        return Err(Skip::Unsupported(
+            "an unbounded or unknown descriptor table",
+        ));
+    }
+    Ok(())
+}
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -155,8 +188,6 @@ struct Inner {
 struct TableCounters {
     /// Tables bound from the ring.
     ring: u64,
-    /// Of them, made with [`TABLE_CAP`] entries (their programs' ranges did not say).
-    capped: u64,
     /// Entries asked for past the title heap's end (left out).
     past_end: u64,
     /// One-view tables bound.
@@ -178,6 +209,8 @@ pub struct DescRun {
     direct: RwLock<Option<(u64, u32, u32)>>,
     layout: Layout,
     visible: ID3D12DescriptorHeap,
+    /// The risky table path is opt-in for this run.
+    ring_enabled: bool,
     /// The back end's host: its fills of the read-only textures' copies, for the line.
     host: Arc<D3d12Host>,
 }
@@ -236,6 +269,7 @@ impl DescRun {
             DescHost::new(device, layout.views(), STAGING, ViewMaker { resolve }).map_err(|e| format!("the host's view heaps: {e}"))?;
         let heap = DescHeap::new(layout, &mut dhost);
         let visible = dhost.heap().clone();
+        let ring_enabled = descriptor_table_ring_enabled();
         tracing::info!(views = layout.views(), direct = layout.direct(), staging = STAGING, "desc: the title's view heaps on the host");
         Ok(Arc::new(Self {
             inner: Mutex::new(Inner {
@@ -256,6 +290,7 @@ impl DescRun {
             direct: RwLock::new(None),
             layout,
             visible,
+            ring_enabled,
             host: kept,
         }))
     }
@@ -292,7 +327,8 @@ impl DescRun {
             // direct region, as the title's heap is laid out).
             return Ok(first * SLOT as u32);
         }
-        let wanted = if ask.exact { ask.entries.max(1) } else { ask.entries.max(TABLE_CAP) };
+        check_table_ring_request(self.ring_enabled, ask)?;
+        let wanted = ask.entries.max(1);
         let n = wanted.min(all - first);
         let mut raw = vec![0u8; n as usize * SLOT as usize];
         let none = PhysSpan::new(Backing::Pages, Span::new(0, 0));
@@ -316,7 +352,6 @@ impl DescRun {
             Ok((run, slot, _)) => {
                 held.push(run.0);
                 inner.tables.ring += 1;
-                inner.tables.capped += u64::from(!ask.exact && ask.entries < TABLE_CAP);
                 Ok(slot * SLOT as u32)
             }
             Err(e) => Err(Self::ring_error(&mut inner.tables, e)),
@@ -336,9 +371,13 @@ impl DescRun {
     /// is pushed to `held`.
     ///
     /// # Errors
-    /// If no title resource holds `address`, an unbiased view does not start on 16 bytes
-    /// (a raw view's rule), or the ring has no room.
+    /// If the ring is disabled, no title resource holds `address`, an unbiased view does
+    /// not start on 16 bytes (a raw view's rule), or the ring has no room.
     pub fn root_table(&self, uav: bool, address: u64, biased: bool, held: &mut Vec<u64>) -> Result<D3D12_GPU_DESCRIPTOR_HANDLE, Skip> {
+        check_ring_enabled(
+            self.ring_enabled,
+            "a one-view table for a root view (the title's view heap on the host)",
+        )?;
         let at = if biased { address & !15 } else { address };
         if !at.is_multiple_of(16) {
             return Err(Skip::Unsupported("a one-view table for a root view not on 16 bytes"));
@@ -478,7 +517,7 @@ impl DescRun {
         let c = inner.heap.counters();
         let t = &inner.tables;
         format!(
-            "heaps {}, checks {}, busy {} ms, slots read {}, changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}, refused {:?}, not made {:?}; ring: tables {} (made {}, reused {}, capped {}, entries past the heap {}), one-view {} (made {}, reused {}), slots used {} of {}, wraps {}, full {} (held {}), outside the heaps {}; read-only textures {:?}, not filled {:?}",
+            "heaps {}, checks {}, busy {} ms, slots read {}, changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}, refused {:?}, not made {:?}; ring: tables {} (made {}, reused {}, entries past the heap {}), one-view {} (made {}, reused {}), slots used {} of {}, wraps {}, full {} (held {}), outside the heaps {}; read-only textures {:?}, not filled {:?}",
             inner.heaps.len(),
             c.checks,
             inner.busy.as_millis(),
@@ -494,7 +533,6 @@ impl DescRun {
             t.ring,
             c.held_made,
             c.held_reused,
-            t.capped,
             t.past_end,
             t.one_view,
             c.one_view_made,
@@ -550,6 +588,52 @@ mod tests {
     use windows::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, PAGE_READWRITE};
 
     use super::*;
+
+    #[test]
+    fn descriptor_table_ring_switch_is_off_unless_one() {
+        assert!(!descriptor_table_ring_enabled_from(None));
+        assert!(!descriptor_table_ring_enabled_from(Some("0")));
+        assert!(!descriptor_table_ring_enabled_from(Some("true")));
+        assert!(descriptor_table_ring_enabled_from(Some("1")));
+    }
+
+    #[test]
+    fn descriptor_table_ring_relocates_only_opted_in_finite_extents() {
+        let finite = TableAsk {
+            entries: 3,
+            exact: true,
+            written: Vec::new(),
+        };
+        assert_eq!(
+            check_table_ring_request(false, &finite),
+            Err(Skip::Missing(
+                "a descriptor table outside the direct region of the title's view heap"
+            ))
+        );
+        assert_eq!(
+            check_table_ring_request(true, &TableAsk::default()),
+            Err(Skip::Unsupported(
+                "an unbounded or unknown descriptor table"
+            ))
+        );
+        assert_eq!(check_table_ring_request(true, &finite), Ok(()));
+        assert_eq!(
+            check_ring_enabled(
+                false,
+                "a one-view table for a root view (the title's view heap on the host)"
+            ),
+            Err(Skip::Missing(
+                "a one-view table for a root view (the title's view heap on the host)"
+            ))
+        );
+        assert_eq!(
+            check_ring_enabled(
+                true,
+                "a one-view table for a root view (the title's view heap on the host)"
+            ),
+            Ok(())
+        );
+    }
 
     const BLOCK: u64 = vcs_mem::PAGE_64K;
     const BLOCKS: u64 = 16;
