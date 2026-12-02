@@ -29,9 +29,12 @@
 //! window buffer's. They are made as the tiles they cover are first shown, or a view is
 //! asked for there.
 //!
-//! **Order.** Tile mappings change on a queue of the card's own, which the submission's
-//! queue then waits for on the card ([`CardSpace::map_on`]), before the submission's
-//! uploads. Uploads (staged by `mem`, copied by the host from its upload ring) and the
+//! **Order.** Tile mappings change on a queue of the card's own ([`CardSpace::map_on`]),
+//! before the submission's uploads. Fresh mappings (an address tile that showed nothing)
+//! go at once; unmappings and changes wait on the card for the work every queue has in
+//! flight, which may still use the tiles. Every queue waits for the last mappings before
+//! running more. A dropped tile is not given out again before its unmapping is on the
+//! card's queue. Uploads (staged by `mem`, copied by the host from its upload ring) and the
 //! copies out run in lists of their own, ahead of and after the segment: the buffer is
 //! title memory, in one state between calls.
 //!
@@ -152,6 +155,20 @@ struct State {
     pages: HashMap<Backing, BTreeSet<u64>>,
     /// Mapping changes not made yet: address tile, card tile (`None`: unmapped).
     pending: HashMap<u64, Option<u32>>,
+    /// What each address tile shows as far as the card's queue was told (mappings sent
+    /// to it, whether it has made them yet or not): what tells a fresh mapping from a
+    /// change ([`split`]).
+    on_card: HashMap<u64, u32>,
+    /// Card tiles dropped since the last [`CardSpace::map_on`]: not free again until
+    /// their unmapping is on the card's queue (a fresh mapping, sent at once, must not
+    /// give one to new work while the old addresses' unmapping still waits for work in
+    /// flight that uses it).
+    quarantine: Vec<u32>,
+    /// The card fence value every queue waits for before running more: the last
+    /// mappings sent (fresh ones or changes; unmappings alone need no wait).
+    need: u64,
+    /// The card fence value each host queue last waited for, by queue (its pointer).
+    waited: HashMap<usize, u64>,
     plans: HashMap<u64, Plan>,
     /// View buffers by index ([`CardShared::view_buffer`]).
     views: HashMap<u64, ViewBuffer>,
@@ -180,6 +197,13 @@ pub struct CardCounters {
     pub late: u64,
     /// Bytes submissions wrote that were not copied out, so did not land.
     pub unlanded: u64,
+    /// Mapping batches with unmappings or changes that waited on the card for the work
+    /// queues had in flight (fresh mappings go at once).
+    pub remaps_waited: u64,
+    /// Mapping batches with unmappings or changes where a queue's work was waited for
+    /// only up to a fence wait not met yet (its signal may come after the mappings: waiting past it could
+    /// hang every queue).
+    pub remaps_bounded: u64,
 }
 
 /// The card side shared by `mem` (through [`D3d12Card`]), the host ([`CardSpace`]) and
@@ -202,6 +226,8 @@ pub struct CardShared {
     read_back: AtomicU64,
     late: AtomicU64,
     unlanded: AtomicU64,
+    remaps_waited: AtomicU64,
+    remaps_bounded: AtomicU64,
 }
 
 // SAFETY: D3D12 objects are free-threaded; readback pointers are read only after the
@@ -293,6 +319,8 @@ impl CardShared {
             read_back: AtomicU64::new(0),
             late: AtomicU64::new(0),
             unlanded: AtomicU64::new(0),
+            remaps_waited: AtomicU64::new(0),
+            remaps_bounded: AtomicU64::new(0),
         }))
     }
 
@@ -354,6 +382,8 @@ impl CardShared {
             read_back: r(&self.read_back),
             late: r(&self.late),
             unlanded: r(&self.unlanded),
+            remaps_waited: r(&self.remaps_waited),
+            remaps_bounded: r(&self.remaps_bounded),
         }
     }
 
@@ -433,7 +463,7 @@ impl CardShared {
                 st.pending.insert(va, None);
             }
         }
-        st.free.push(t.id);
+        st.quarantine.push(t.id);
         self.mapped.fetch_sub(TILE, Ordering::Relaxed);
     }
 
@@ -685,6 +715,32 @@ impl CardShared {
     }
 }
 
+/// `pending`'s mappings in two: fresh ones (an address tile the card's queue was told
+/// shows nothing, or the same tile again for a new view buffer), which no work in flight
+/// can be using, and unmappings and changes, which must wait for the work in flight.
+/// Unmapping an address tile that shows nothing is dropped. `on_card` becomes what the
+/// card's queue is told.
+#[allow(clippy::type_complexity)]
+fn split(
+    pending: &[(u64, Option<u32>)],
+    on_card: &mut HashMap<u64, u32>,
+) -> (Vec<(u64, Option<u32>)>, Vec<(u64, Option<u32>)>) {
+    let (mut fresh, mut slow) = (Vec::new(), Vec::new());
+    for &(va, t) in pending {
+        let was = match t {
+            Some(id) => on_card.insert(va, id),
+            None => on_card.remove(&va),
+        };
+        match (t, was) {
+            (Some(id), Some(old)) if old != id => slow.push((va, t)),
+            (Some(_), _) => fresh.push((va, t)),
+            (None, Some(_)) => slow.push((va, None)),
+            (None, None) => {}
+        }
+    }
+    (fresh, slow)
+}
+
 impl CardSpace for CardShared {
     fn locate(&self, phys: PhysSpan) -> Option<(ID3D12Resource, u64)> {
         let st = lock(&self.state);
@@ -696,52 +752,112 @@ impl CardSpace for CardShared {
         Self::place(&st, self.window, phys).map_or_else(|| (TILE - phys.span.start % TILE).min(phys.span.len()), |(_, n)| n)
     }
 
-    fn map_on(&self, queue: &ID3D12CommandQueue) {
-        let (pending, heaps, views) = {
+    fn map_on(&self, queue: &ID3D12CommandQueue, behind: &[(ID3D12Fence, u64)], bounded: bool) {
+        // Held over the whole call: the card queue's commands go in the order of their
+        // fence values.
+        let mut v = lock(&self.value);
+        let (fresh, slow, heaps, views, freed) = {
             let mut st = lock(&self.state);
             if st.pending.is_empty() {
-                return;
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new())
+            } else {
+                // Copies of a tile past the first 2 GiB go through a view buffer: it is
+                // made now, before this submission's uploads and copies.
+                let first = self.window.start / TILE;
+                let need: BTreeSet<u64> = st
+                    .pending
+                    .iter()
+                    .filter(|(_, t)| t.is_some())
+                    .map(|(va, _)| (va - first) * TILE)
+                    .filter(|off| *off >= VIEW_BYTES - VIEW_STEP)
+                    .map(|off| off / VIEW_STEP)
+                    .collect();
+                for k in need {
+                    self.ensure_view(&mut st, k);
+                }
+                let mut p: Vec<_> = st.pending.drain().collect();
+                p.sort_unstable();
+                let (fresh, slow) = split(&p, &mut st.on_card);
+                let views: Vec<(u64, ID3D12Resource)> = st.views.iter().map(|(k, v)| (*k, v.buffer.clone())).collect();
+                (fresh, slow, st.heaps.clone(), views, std::mem::take(&mut st.quarantine))
             }
-            // Copies of a tile past the first 2 GiB go through a view buffer: it is made
-            // now, before this submission's uploads and copies.
-            let first = self.window.start / TILE;
-            let need: BTreeSet<u64> = st
-                .pending
-                .iter()
-                .filter(|(_, t)| t.is_some())
-                .map(|(va, _)| (va - first) * TILE)
-                .filter(|off| *off >= VIEW_BYTES - VIEW_STEP)
-                .map(|off| off / VIEW_STEP)
-                .collect();
-            for k in need {
-                self.ensure_view(&mut st, k);
-            }
-            let mut p: Vec<_> = st.pending.drain().collect();
-            p.sort_unstable();
-            let views: Vec<(u64, ID3D12Resource)> = st.views.iter().map(|(k, v)| (*k, v.buffer.clone())).collect();
-            (p, st.heaps.clone(), views)
         };
         let first = self.window.start / TILE;
         // The window buffer, then each view buffer over its part of the window: every
         // resource that shows an address tile is mapped alike.
-        self.update(&self.buffer, &pending, &heaps, |va| u32::try_from(va - first).ok());
-        for (k, buffer) in views {
-            let (lo, hi) = view_tiles(k, self.window);
-            let mine: Vec<(u64, Option<u32>)> =
-                pending.iter().copied().filter(|(va, _)| (lo..hi).contains(&(va - first))).collect();
-            if !mine.is_empty() {
-                self.update(&buffer, &mine, &heaps, |va| u32::try_from(va - first - lo).ok());
+        let update = |tiles: &[(u64, Option<u32>)]| {
+            self.update(&self.buffer, tiles, &heaps, |va| u32::try_from(va - first).ok());
+            for (k, buffer) in &views {
+                let (lo, hi) = view_tiles(*k, self.window);
+                let mine: Vec<(u64, Option<u32>)> =
+                    tiles.iter().copied().filter(|(va, _)| (lo..hi).contains(&(va - first))).collect();
+                if !mine.is_empty() {
+                    self.update(buffer, &mine, &heaps, |va| u32::try_from(va - first - lo).ok());
+                }
             }
-        }
-        let mut v = lock(&self.value);
-        *v += 1;
-        // SAFETY: queues and a fence of ours.
-        unsafe {
-            if let Err(e) = self.queue.Signal(&self.fence, *v) {
+        };
+        let signal = |v: &mut u64| {
+            *v += 1;
+            // SAFETY: our queue and fence.
+            if let Err(e) = unsafe { self.queue.Signal(&self.fence, *v) } {
                 crate::removed::check("Signal(card mappings)", e.code().0);
                 tracing::error!(%e, "card mapping signal");
             }
-            if let Err(e) = queue.Wait(&self.fence, *v) {
+        };
+        let mut need = None;
+        // Fresh mappings first, at once: an address that showed nothing cannot be in
+        // use by work in flight.
+        if !fresh.is_empty() {
+            update(&fresh);
+            signal(&mut v);
+            need = Some(*v);
+        }
+        // Unmappings and changes after every queue's work so far: tiles are not
+        // remapped under work that still uses them (D3D12 refuses it: debug layer error
+        // 1047, and the device may be removed).
+        if !slow.is_empty() {
+            let mut waited = false;
+            for (fence, value) in behind {
+                // SAFETY: a fence of the host's.
+                if unsafe { fence.GetCompletedValue() } >= *value {
+                    continue;
+                }
+                waited = true;
+                // SAFETY: our queue and a fence of the host's.
+                if let Err(e) = unsafe { self.queue.Wait(fence, *value) } {
+                    crate::removed::check("Wait(work before card mappings)", e.code().0);
+                    tracing::error!(%e, "the card's mappings' wait for work in flight");
+                }
+            }
+            if waited {
+                self.remaps_waited.fetch_add(1, Ordering::Relaxed);
+            }
+            if bounded {
+                self.remaps_bounded.fetch_add(1, Ordering::Relaxed);
+            }
+            update(&slow);
+            signal(&mut v);
+            // New work must see the changes; an unmapped address is not read again.
+            if slow.iter().any(|(_, t)| t.is_some()) {
+                need = Some(*v);
+            }
+        }
+        let mut st = lock(&self.state);
+        // The dropped tiles' unmappings are on the card's queue: what is mapped to them
+        // from now on is made after (one queue, in order).
+        st.free.extend(freed);
+        if let Some(n) = need {
+            st.need = n;
+        }
+        // Every queue waits for the last mappings before running more, with or without
+        // changes of its own: a third queue's next work must not run against tiles not
+        // mapped yet (they read zero and drop writes).
+        let need = st.need;
+        let seen = st.waited.entry(queue.as_raw() as usize).or_insert(0);
+        if *seen < need {
+            *seen = need;
+            // SAFETY: a queue of the host's and our fence.
+            if let Err(e) = unsafe { queue.Wait(&self.fence, need) } {
                 crate::removed::check("Wait(card mappings)", e.code().0);
                 tracing::error!(%e, "a queue's wait for the card's mappings");
             }

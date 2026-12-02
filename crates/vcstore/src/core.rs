@@ -467,6 +467,8 @@ impl FrameThread {
                                 remapped = n.remapped,
                                 late = n.late,
                                 unlanded_mib = n.unlanded >> 20,
+                                remaps_waited = n.remaps_waited,
+                                remaps_bounded = n.remaps_bounded,
                                 slow_writes,
                                 slow_pages,
                                 slow_queries,
