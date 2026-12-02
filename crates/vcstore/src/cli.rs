@@ -15,8 +15,8 @@ options of run:
   --no-gpu          no device, no window, no back end: the loader, the HLE and mem only
   --warp            the WARP software device instead of the card
   --debug-layer     the Direct3D 12 debug layer
-  --size <W>x<H>    the swap chain's size (default: the size of the title's first
-                    presented plane, so its picture is shown without scaling)
+  --size <W>x<H>    the swap chain's size (default: the window's client size, capped
+                    at the title's presented plane, and following the window's resizes)
   --mem-oracle      mem copies every range a submission reads, every time (always
                     copy, the reference the classes are checked against): a diagnostic
 
@@ -43,7 +43,7 @@ pub struct Run {
     pub gpu: bool,
     pub warp: bool,
     pub debug_layer: bool,
-    /// The swap chain's size; `None`: the title's first presented plane's.
+    /// The swap chain's size; `None`: the window's, capped at the title's plane.
     pub size: Option<(u32, u32)>,
     /// `mem` is "always copy" instead of the classes.
     pub mem_oracle: bool,
@@ -147,7 +147,7 @@ mod tests {
             panic!("a run");
         };
         assert!(r.mem_oracle);
-        assert_eq!(r.size, None, "no --size: the chain follows the title's plane");
+        assert_eq!(r.size, None, "no --size: the chain follows the window");
         assert!(parse(&args(&["run"])).is_err());
         assert!(parse(&args(&["run", "a", "b"])).is_err());
         assert!(parse(&args(&["run", "--size", "10x10", "a"])).is_err());
