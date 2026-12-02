@@ -10,8 +10,8 @@ $ErrorActionPreference = 'Stop'
 if ($RunFolder) {
     $folder = Get-Item -LiteralPath $RunFolder
 } else {
-    $home = if ($env:VCSTORE_HOME) { $env:VCSTORE_HOME } else { Join-Path $env:LOCALAPPDATA 'vcstore' }
-    $folder = Get-ChildItem -LiteralPath (Join-Path $home 'runs') -Directory |
+    $vcstoreHome = if ($env:VCSTORE_HOME) { $env:VCSTORE_HOME } else { Join-Path $env:LOCALAPPDATA 'vcstore' }
+    $folder = Get-ChildItem -LiteralPath (Join-Path $vcstoreHome 'runs') -Directory |
         Sort-Object LastWriteTime -Descending |
         Select-Object -First 1
 }
