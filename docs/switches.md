@@ -49,9 +49,9 @@ grep -rhoE '"VCSTORE_[A-Z0-9_]+"' crates --include=*.rs | sort -u
 ## Loader and CPU diagnostics (`vcs-loader`)
 
 - `VCSTORE_WATCH_WAITED` — off. A hardware watchpoint on the place the first emulated spin-wait waits on; logs which CPU thread writes it (`vcs-loader/src/write_watch.rs`).
-- `VCSTORE_STACKS` — off. `<from>,<to>,...`: sample thread stacks between two times (`vcs-loader/src/stacks.rs`).
+- `VCSTORE_STACKS` — off. `<seconds>,<seconds>,...`: every thread's stack, as `module+rva`, to stderr at each time (seconds from the run's start) (`vcs-loader/src/stacks.rs`, started in `vcstore/src/core.rs`).
 - `VCSTORE_STACKS_AT_KILL` — off. Every thread's stack on the first write to address 0 (`vcs-loader/src/crash.rs`).
-- `VCSTORE_PROFILE` — off. `<from>,<to>,<ms>,<file>`: sample the busiest threads and write counted stacks (`vcs-loader/src/profile.rs`).
+- `VCSTORE_PROFILE` — off. `<from>,<to>,<ms>,<file>`: sample the 28 busiest threads every `<ms>` between two times (seconds from the run's start) and write their counted stacks, as `module+rva`, to `<file>`, written every 10 s and at the end (`vcs-loader/src/profile.rs`, started in `vcstore/src/core.rs`).
 - `VCSTORE_WRITE_SITES` — off. `<file>`: log the instructions that write watched places (`vcs-loader/src/write_sites.rs`).
 - `VCSTORE_TRAP_LOG` — none. Where the trap test's child writes its crash log (`vcs-loader/src/thunks.rs`).
 
@@ -77,7 +77,7 @@ grep -rhoE '"VCSTORE_[A-Z0-9_]+"' crates --include=*.rs | sort -u
 - `VCSTORE_XMEM_OWN_SEARCH` — on. `0`: let the system search for free address space (slow with large placeholders).
 - `VCSTORE_WATCH_LARGE_XMEM` — on. `0`: keep large blocks on the host heap.
 - `VCSTORE_XMEM_SECTIONS` — off. Trace backing-section lifetimes.
-- `VCSTORE_SECTION_WINDOW` — on. `0`: a view for each write, as before.
+- `VCSTORE_SECTION_WINDOW` — on. The HLE keeps one writable view of each section, for streamed writes and for card writes landed into section bytes (plain copies, no system call). `0`: a view for each streamed write and landings through the title's views, as before.
 - `VCSTORE_MAP_LEAN` — on. `0`: map and commit every time, as before.
 - `VCSTORE_MAP_ONCE` — off. Map a whole range at once.
 - `VCSTORE_MAP_RUNS` — off. One view per run of pages instead of one per page.
@@ -105,6 +105,7 @@ grep -rhoE '"VCSTORE_[A-Z0-9_]+"' crates --include=*.rs | sort -u
 - `VCSTORE_DSTORAGE_LOG` — off. `<file>`: a line for every request and status write (`dstorage.rs`).
 - `VCSTORE_DSTORAGE_TRACE` — 0. `1`: batches and suspicious requests; `2`: every request (`dstorage.rs`).
 - `VCSTORE_WALLS_TRACE` — 0. `1`: failed reads with their file; `2`: every read (`dstorage.rs`).
+- `VCSTORE_BCPACK_TABLES` — `<home>\local\bcpack-tables.bin` if it exists (home: `VCSTORE_HOME`, else `%LOCALAPPDATA%\vcstore`). The BCPack table file to read: VCStore ships none. Without one, a warning names the paths looked at: every BCPack-compressed load will fail, and the title's loading will stall. The file is the user's own, kept outside the repository: never commit or distribute it. The log names the file used and its size, never its content (`dstorage.rs`).
 - `VCSTORE_BENCH_FILE`, `VCSTORE_BENCH_CHUNKS` — none (ignored benches). A file and a folder of packed chunks to time reads and unpacking (`dstorage.rs`).
 - `VCSTORE_DS_EXPECT_LIMITS` — off (test). Check the limits a test run was given (`dstorage.rs`).
 
@@ -168,7 +169,7 @@ grep -rhoE '"VCSTORE_[A-Z0-9_]+"' crates --include=*.rs | sort -u
 ## Formats (`vcs-formats`, `vcs-res`)
 
 - `VCSTORE_GPU_DETILE` — off. `1`: detile textures on the card; `alt`: 20 s with, 20 s without (`vcs-res/src/gpudetile.rs`).
-- `VCSTORE_BCPACK_TABLES`, `VCSTORE_BCPACK_CASES` — none (ignored test). A table file and packed cases (`vcs-formats/src/bcpack.rs`).
+- `VCSTORE_BCPACK_CASES` — none (ignored test). Packed cases, unpacked with the table file `VCSTORE_BCPACK_TABLES` names (above, under files and streaming) (`vcs-formats/src/bcpack.rs`).
 - `VCSTORE_XMA_STREAMS`, `VCSTORE_XMA_REFERENCE` — none (ignored tests). Saved audio streams and reference decodes (`vcs-formats/src/xma.rs`).
 
 ## Resources and host objects (`vcs-res/src/`)
