@@ -109,6 +109,20 @@ Each boot of a title stopped somewhere; the PR that fixed it is named.
   checks pass. Series X boot: the intro movie plays, 120 s with no crash;
   Series S boot: past startup, about 20 s.
 
+### Descriptor ring, exploratory run (2026-12-02)
+
+- Series X, 12900KS/RTX 3090 Ti, 32 GB RAM, `VCSTORE_DESCRIPTOR_TABLE_RING=1`,
+  fresh data with no imported save. After 187 s the process exited with
+  `0xC0000005` while writing to unmapped memory; the crash did not resolve to
+  a VCStore/HLE source path. The run recorded 210,255 works (193,433 draws,
+  8,489 dispatches), skipped 2,397, and had no backend errors, ring-full
+  events or wraps. It made 135,379 descriptor tables, reused 19,850, and
+  bound 9,817 one-view tables. This is not a performance or correctness
+  result.
+- In an earlier fresh run, changing a subtitle-size setting preceded a
+  `0xC0000409` exit; leaving it unchanged advanced farther before the
+  access violation above. No save was imported. No captures were enabled.
+
 ## Open work (2026-12-02)
 
 The README's "Next" in full, as it stood when the README was shortened:
@@ -134,7 +148,9 @@ The README's "Next" in full, as it stood when the README was shortened:
   later write in flight covered now lands when its queue passes it.
 - Validate the opt-in descriptor-table ring (`VCSTORE_DESCRIPTOR_TABLE_RING=1`)
   on additional cards; upstream #71's Series X device run is recorded in
-  `docs/architecture.md`. No title run has been made with this switch added.
+  `docs/architecture.md`; this exploratory 3090 Ti run did not complete.
+- Investigate the two fresh-run exits above without attaching raw logs, saves,
+  captures or title identifiers.
 - Diagnostics, off by default: `VCSTORE_SAMPLE=1` (the main thread sampled
   every millisecond), `VCSTORE_TRACE_IMPORTS=1` (5 s of the title's imports
   from a movie's pause), `VCSTORE_WATCH_WAITED=1`. All switches:
