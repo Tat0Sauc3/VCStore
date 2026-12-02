@@ -82,6 +82,12 @@ pub fn install(
     adapter: Option<IDXGIAdapter3>,
     submission: Box<dyn Submission>,
 ) -> windows::core::Result<()> {
+    let vendor = adapter.as_ref().and_then(|a| {
+        // SAFETY: a plain adapter query.
+        unsafe { a.GetDesc1() }.ok().map(|d| d.VendorId)
+    });
+    tell_translator(&device, vendor);
+    crate::pipeline::refused::read_caps(&device);
     let host = Host {
         messages: device.cast::<ID3D12InfoQueue>().ok(),
         rtvs: Ring::new(&device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV)?,
@@ -92,6 +98,23 @@ pub fn install(
     };
     HOST.set(host)
         .map_err(|_| windows::core::Error::new(windows::Win32::Foundation::E_FAIL, "the host was installed already"))
+}
+
+/// Tells the shader translator how wide `device`'s waves are, before it
+/// translates anything: console wave64 compute programs whose cross-lane code
+/// stays inside 32-lane halves are made for waves of 32 where the GPU runs no
+/// wider (NVIDIA), instead of asking for waves of 64 the device refuses. AMD
+/// (`vendor` 0x1002) with waves of 32 and 64 is RDNA. Returns the device's
+/// (fewest, most) lanes, `None` if it does not say.
+fn tell_translator(device: &ID3D12Device, vendor: Option<u32>) -> Option<(u32, u32)> {
+    let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+    // SAFETY: `o1` is the structure this feature fills, of its size.
+    unsafe { device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS1, (&raw mut o1).cast(), size_of_val(&o1) as u32) }.ok()?;
+    let (min, max) = (o1.WaveLaneCountMin, o1.WaveLaneCountMax);
+    tracing::info!(min, max, "host wave lanes");
+    vcs_shader::emit::set_host_max_wave(max);
+    vcs_shader::emit::set_host_rdna(vendor == Some(0x1002) && min == 32 && max == 64);
+    Some((min, max))
 }
 
 /// The adapter `device` was made on, for [`install`]; `None` if the system
@@ -539,6 +562,32 @@ fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    /// The translator learns the device's widest wave when a device is
+    /// handed over; before, it went on not knowing (0), and wave64 console
+    /// programs asked NVIDIA for waves of 64 and were refused.
+    #[test]
+    fn the_translator_learns_the_devices_wave_width() {
+        let Ok(adapter) = super::warp_adapter() else { return };
+        let mut device: Option<super::ID3D12Device> = None;
+        // SAFETY: plain device creation.
+        if unsafe {
+            windows::Win32::Graphics::Direct3D12::D3D12CreateDevice(
+                &adapter,
+                windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0,
+                &mut device,
+            )
+        }
+        .is_err()
+        {
+            return;
+        }
+        let device = device.unwrap();
+        let (_, max) = super::tell_translator(&device, None).expect("the device names its wave lanes");
+        assert!(max >= 4);
+        assert_eq!(vcs_shader::emit::host_settings()[0], max);
+        assert_eq!(vcs_shader::emit::host_settings()[3], 0, "not AMD: not RDNA");
+    }
+
     #[test]
     fn idle_time_shrinks_with_free_ram() {
         const GIB: u64 = 1 << 30;
