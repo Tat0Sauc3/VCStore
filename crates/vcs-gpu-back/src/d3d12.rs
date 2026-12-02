@@ -167,6 +167,8 @@ pub struct D3d12Rec {
     stamp: Option<u32>,
     /// Submissions whose writes this list copies out.
     card_seqs: Vec<u64>,
+    /// Open until executed (`views::Lists`).
+    ticket: Option<views::Ticket>,
 }
 
 /// A closed list.
@@ -176,6 +178,8 @@ pub struct D3d12List {
     pub kind: HostKind,
     regions: Vec<u64>,
     card_seqs: Vec<u64>,
+    /// Open until executed (`views::Lists`).
+    ticket: Option<views::Ticket>,
 }
 
 // SAFETY: a list is recorded by one thread at a time (it moves between threads, it is
@@ -198,8 +202,7 @@ pub const UPLOAD_RING: u64 = 64 << 20;
 /// of any size streams through the ring.
 pub const UPLOAD_PIECE: u64 = 16 << 20;
 
-/// Where each queue stood: (its fence, the value it last signalled).
-type Marks = Vec<(HostFenceId, u64)>;
+use views::Marks;
 
 /// [`Host`] on a D3D12 device.
 pub struct D3d12Host {
@@ -222,17 +225,24 @@ pub struct D3d12Host {
     timers: timing::Timers,
     /// The textures the card only reads, and the filling of their copies.
     read_only: fill::ReadOnly,
-    /// Host textures for image views made from memory, by description.
-    view_textures: Mutex<HashMap<ViewTextureKey, ResourceId>>,
+    /// Host textures for image views made from memory, by description, and when they
+    /// are released ([`views`]).
+    views: Mutex<views::ViewCopies>,
+    /// Lists opened and not executed yet, which released view copies wait for.
+    lists: views::Lists,
+    /// View copies released, until the card is done with them.
+    view_releases: Mutex<views::Releases<ID3D12Resource>>,
     /// What those are made for ([`ViewCensus`]).
     view_census: Mutex<ViewCensus>,
     /// Debug-layer message kinds reported so far ([`Self::debug_report`]).
     debug_seen: Mutex<std::collections::HashSet<i32>>,
+    /// Barriers dropped: the host knows no resource of that number.
+    unknown_barriers: std::sync::atomic::AtomicU64,
 }
 
 /// An image view's texture: address, dimension, width, height, layers, mips, format,
 /// layout.
-type ViewTextureKey = (u64, u32, u64, u32, u16, u16, u32, u32);
+type ViewTextureKey = views::Key;
 
 /// Where the address of an image view made from memory lies, for [`ViewCensus`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -247,8 +257,9 @@ pub enum ViewAddress {
 
 /// The census of the host textures made for image views from memory: how many and how
 /// many bytes by where their address lies; addresses with more than one (and which part
-/// of the description differs from the last one made there); and how many were asked for
-/// by a view made lately. Copies are never released, so made is live.
+/// of the description differs from the last one made there); and how many live ones were
+/// asked for by a view made lately. Made counts since the start: what is live and what was
+/// released is the view copies' line ([`views::ViewCounters`]).
 #[derive(Default)]
 struct ViewCensus {
     made: [u64; 3],
@@ -299,9 +310,7 @@ impl ViewCensus {
     }
 }
 
-/// The first number of the host's own textures for image views made from memory (above
-/// the title's resources' numbers).
-pub const VIEW_TEXTURES: u32 = 0xC000_0000;
+pub use views::VIEW_TEXTURES;
 
 // SAFETY: D3D12 devices, queues, fences and resources are free-threaded; the lists
 // kept in the pools are only touched under their mutex; the upload ring's mapped
@@ -353,9 +362,12 @@ impl D3d12Host {
             released: Mutex::new(Vec::new()),
             timers: timing::Timers::default(),
             read_only: fill::ReadOnly::default(),
-            view_textures: Mutex::new(HashMap::new()),
+            views: Mutex::new(views::ViewCopies::default()),
+            lists: views::Lists::default(),
+            view_releases: Mutex::new(views::Releases::default()),
             view_census: Mutex::new(ViewCensus::default()),
             debug_seen: Mutex::new(std::collections::HashSet::new()),
+            unknown_barriers: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -453,28 +465,162 @@ impl D3d12Host {
     /// A host texture for an image view the title made from memory, with no resource:
     /// one per description (address, size, format, layout), made on first ask and filled
     /// as the read-only textures' copies are, under a number of the host's own.
+    /// A new description over another texture's bytes releases that one's copy at the
+    /// next [`views_tick`](Self::views_tick) ([`views`]).
     pub fn view_texture(&self, desc: crate::resources::TitleResourceDesc, at: ViewAddress) -> Option<(ResourceId, ID3D12Resource)> {
-        let key = (desc.address, desc.dimension, desc.width, desc.height, desc.depth_or_array_size, desc.mip_levels, desc.format, desc.layout);
-        let (id, new) = {
-            let mut v = lock(&self.view_textures);
-            let n = v.len() as u32;
-            let mut new = false;
-            let id = *v.entry(key).or_insert_with(|| {
-                let id = ResourceId(VIEW_TEXTURES + n);
+        let key = view_key(&desc);
+        let bytes = fill::title_bytes(&desc).unwrap_or(0);
+        let asked = {
+            let mut v = lock(&self.views);
+            let asked = v.ask(key, bytes, Instant::now());
+            if let views::Asked::New(id) = asked {
                 self.read_only.told(id, desc);
-                new = true;
-                id
-            });
-            (id, new)
+            }
+            asked
         };
+        let id = asked.id();
         let mut census = lock(&self.view_census);
-        if new {
-            census.made(id, key, at, fill::title_bytes(&desc).unwrap_or(0));
+        if matches!(asked, views::Asked::New(_)) {
+            census.made(id, key, at, bytes);
         } else {
             census.asked.insert(id, Instant::now());
         }
         drop(census);
         Some((id, self.read_only_copy(id)?))
+    }
+
+    /// Whether the view of `desc` has a live host copy (a direct slot naming it is made
+    /// again, not null, after a release at its address).
+    #[must_use]
+    pub fn view_live(&self, desc: &crate::resources::TitleResourceDesc) -> bool {
+        lock(&self.views).live(&view_key(desc))
+    }
+
+    /// The generation of views at `address` from copies released there (0: none was),
+    /// to mix into the view's generation ([`views::ViewCopies::generation`]).
+    #[must_use]
+    pub fn view_generation(&self, address: u64) -> u32 {
+        lock(&self.views).generation(address)
+    }
+
+    /// Tables for draws named the image views at `addresses`: their copies are in use
+    /// (idle ones are checked again before the next submission).
+    pub fn views_named(&self, addresses: &[u64]) {
+        if addresses.is_empty() {
+            return;
+        }
+        let named = {
+            let mut v = lock(&self.views);
+            v.named(addresses, Instant::now());
+            v.ids_at(addresses)
+        };
+        self.read_only.named(&named);
+    }
+
+    /// `mem`'s record of the title spans written, for the fills' worker
+    /// (`VCSTORE_FILL_WRITTEN`, [`fill::Written`]).
+    pub fn set_fill_written(&self, written: Arc<fill::Written>) {
+        self.read_only.set_written(written);
+    }
+
+    /// The card's local memory budget and use: the view copies' cap
+    /// (`VCSTORE_VIEW_LRU`, [`views`]).
+    pub fn card_budget(&self, budget: u64, usage: u64) {
+        lock(&self.views).set_budget(budget, usage);
+    }
+
+    /// The view copies' turn, on the submitting thread between two submissions
+    /// ([`views`]): copies under textures the title made over `moved` (`texture_at`: a
+    /// title texture holds the address now), unmapped (`unmapped`, asked of a few copies
+    /// at a time), superseded by another texture and named by no direct slot (`referenced`),
+    /// idle and, with the LRU, over
+    /// the cap. The released ones' addresses get another generation, their copies stop
+    /// being filled, and their host textures wait for the open lists and the queues.
+    /// Returns the released copies' addresses: the caller makes the direct slots naming
+    /// them null (`vcs_desc::DescHeap::views_gone`) before the next submission.
+    pub fn views_tick(
+        &self,
+        moved: &[(u64, u64)],
+        texture_at: &dyn Fn(u64) -> bool,
+        referenced: &dyn Fn(u64) -> bool,
+        unmapped: &mut views::Unmapped<'_>,
+    ) -> Vec<u64> {
+        let now = Instant::now();
+        // Lists opened from here on make their tables with the new generations.
+        let opened = self.lists.now();
+        let gone = {
+            let mut v = lock(&self.views);
+            if !moved.is_empty() {
+                v.title_textures(moved, texture_at);
+            }
+            if v.sweep_due(now) {
+                v.settle(referenced);
+                // Idle copies only feed the LRU: they are still checked and filled again
+                // (a copy a shader reads by indexing the heap is never named by a table).
+                v.sweep(now, unmapped);
+                v.over_cap(referenced);
+            }
+            v.take_doomed(now)
+        };
+        let mut starts = Vec::with_capacity(gone.len());
+        if !gone.is_empty() {
+            let mut census = lock(&self.view_census);
+            let mut releases = lock(&self.view_releases);
+            for (id, _, start) in gone {
+                self.read_only.retire(id);
+                census.asked.remove(&id);
+                if let Some((r, _)) = write(&self.resources).remove(&id) {
+                    releases.release(r, opened);
+                }
+                starts.push(start);
+            }
+            starts.sort_unstable();
+            starts.dedup();
+        }
+        lock(&self.view_releases).pump(self.lists.oldest(), &|| self.marks(), &|f| self.completed(f));
+        starts
+    }
+
+    /// The view copies in one line, for the run's 5-second line.
+    #[must_use]
+    pub fn views_line(&self) -> String {
+        let c = lock(&self.views).counters();
+        let (lists, fences) = lock(&self.view_releases).held();
+        format!(
+            "view copies live {} ({} MiB), released [another texture, unmapped, a title texture, LRU] {:?} (cap {} MiB), revived {}, superseded kept (a direct slot names them) {}, idle {}, woken {}, released waiting for lists {} for fences {}",
+            c.live,
+            c.live_bytes >> 20,
+            c.released,
+            c.cap >> 20,
+            c.revived,
+            c.superseded_kept,
+            c.idle,
+            c.woken,
+            lists,
+            fences
+        )
+    }
+
+    /// A barrier names a resource the host does not know: dropped, counted (the first 16
+    /// said as warnings, the rest at debug).
+    fn unknown_barrier(&self, resource: ResourceId) {
+        let n = self.unknown_barriers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if n < 16 {
+            tracing::warn!(?resource, "a barrier on a resource the host does not know (the first 16 said; counted in the desc line)");
+        } else {
+            tracing::debug!(?resource, "a barrier on a resource the host does not know");
+        }
+    }
+
+    /// Barriers dropped since the start: the host knew no resource of their number.
+    #[must_use]
+    pub fn unknown_barriers(&self) -> u64 {
+        self.unknown_barriers.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Where each queue stands now (the value each last signalled).
+    fn marks(&self) -> Marks {
+        read(&self.queues).iter().map(|q| (q.fence_id, *lock(&q.value))).collect()
     }
 
     /// The census of view copies ([`ViewCensus`]), for the run's line; "lately" is the
@@ -605,7 +751,7 @@ impl D3d12Host {
                     after,
                 } => {
                     let Some(res) = self.resource(resource) else {
-                        tracing::warn!(?resource, "a barrier on a resource the host does not know");
+                        self.unknown_barrier(resource);
                         continue;
                     };
                     out.push(D3D12_RESOURCE_BARRIER {
@@ -660,7 +806,7 @@ impl D3d12Host {
                     layout_after,
                 } => {
                     let Some(res) = self.resource(resource) else {
-                        tracing::warn!(?resource, "a barrier on a resource the host does not know");
+                        self.unknown_barrier(resource);
                         continue;
                     };
                     let (first, mips) = match sub {
@@ -693,7 +839,7 @@ impl D3d12Host {
                     access_after,
                 } => {
                     let Some(res) = self.resource(resource) else {
-                        tracing::warn!(?resource, "a barrier on a resource the host does not know");
+                        self.unknown_barrier(resource);
                         continue;
                     };
                     buffers.push(D3D12_BUFFER_BARRIER {
@@ -1052,6 +1198,7 @@ impl Host for D3d12Host {
             regions: Vec::new(),
             stamp,
             card_seqs: Vec::new(),
+            ticket: Some(self.lists.open()),
         })
     }
 
@@ -1163,6 +1310,7 @@ impl Host for D3d12Host {
             kind: rec.kind,
             regions: rec.regions,
             card_seqs: rec.card_seqs,
+            ticket: rec.ticket,
         })
     }
 
@@ -1207,6 +1355,8 @@ impl Host for D3d12Host {
                 fence: q.fence.clone(),
                 value,
             });
+            // Executed, its fence value signalled: no longer open (`views::Lists`).
+            drop(l.ticket);
         }
         Ok(value)
     }
@@ -1915,14 +2065,16 @@ impl crate::resources::TitleResources for D3d12Host {
         let Some((r, _)) = write(&self.resources).remove(&id) else {
             return;
         };
-        let marks: Marks = read(&self.queues)
-            .iter()
-            .map(|q| (q.fence_id, *lock(&q.value)))
-            .collect();
+        let marks = self.marks();
         let mut kept = lock(&self.released);
         kept.retain(|(_, marks)| marks.iter().any(|&(f, v)| self.completed(f) < v));
         kept.push((r, marks));
     }
+}
+
+/// The key of a view copy's description.
+const fn view_key(d: &crate::resources::TitleResourceDesc) -> ViewTextureKey {
+    (d.address, d.dimension, d.width, d.height, d.depth_or_array_size, d.mip_levels, d.format, d.layout)
 }
 
 /// Whether the card writes `format` through typed read-write views.
@@ -2127,6 +2279,8 @@ impl vcs_res::seam::Submission for ResSubmission {
                 kind: HostKind::Direct,
                 regions: Vec::new(),
                 card_seqs: Vec::new(),
+                // The resource side's lists name no view copy.
+                ticket: None,
             }
         });
         let ticket = self.inbox.push(closed.collect::<Vec<_>>());
@@ -2190,5 +2344,6 @@ pub mod fill;
 #[cfg(test)]
 mod tests;
 mod timing;
+pub mod views;
 
 pub use timing::ListTime;

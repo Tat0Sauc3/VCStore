@@ -55,7 +55,7 @@ use crate::card::{
 use crate::class::{Class, ClassCounters, Epoch};
 use crate::guard::{FakeOs, Guard, Guards};
 use crate::iface::{
-    Attrs, Fence, KernelWrite, LockId, Mem, MemError, Protection, SectionId, Submission,
+    Attrs, Fence, KernelWrite, LockId, Mem, MemError, Protection, SectionId, Submission, Watcher,
 };
 use crate::range_map::{Piece, RangeMap};
 use crate::ranges::{HOT_STREAK, Ranges, Seen};
@@ -363,10 +363,12 @@ pub struct ClassMem<T, C, O> {
     staged: VecDeque<Arc<Staging>>,
     /// Private backings the OS watches.
     watched: HashSet<Backing>,
-    /// Addresses `desc` was given by [`interpreted_written`](Self::interpreted_written)
-    /// and that no write (CPU, kernel, card) nor a change of mapping touched since.
-    desc_seen: RangeMap<()>,
+    /// Addresses each [`Watcher`] was given by [`written_for`](Self::written_for) and that
+    /// no write (CPU, kernel, card) nor a change of mapping touched since.
+    seen: [RangeMap<()>; Watcher::COUNT],
     stats: MechStats,
+    /// Buffers kept between stagings and landings ([`crate::card::Buffers`]).
+    buffers: crate::card::Buffers,
     /// A check of the card's copy is due ([`Config::check_every`]).
     check_due: bool,
     /// Where the next check starts in its submission's bytes to compare (each compares a
@@ -414,8 +416,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             on_card: HashMap::new(),
             staged: VecDeque::new(),
             watched: HashSet::new(),
-            desc_seen: RangeMap::new(),
+            seen: std::array::from_fn(|_| RangeMap::new()),
             stats: MechStats::default(),
+            buffers: crate::card::Buffers::default(),
             check_due: false,
             check_cursor: 0,
             #[cfg(test)]
@@ -520,17 +523,21 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         if let Some(m) = self.fresh.get_mut(&phys.backing) {
             m.remove(phys.span);
         }
-        // What `desc` was given there is out of date too, through every view.
-        if !self.desc_seen.is_empty() {
+        // What the watchers were given there is out of date too, through every view.
+        if self.seen.iter().any(|s| !s.is_empty()) {
             for (va, _) in self.space.views_of(phys) {
-                self.desc_seen.remove(va);
+                for s in &mut self.seen {
+                    s.remove(va);
+                }
             }
         }
     }
 
     /// The addresses of `span` show other bytes now (mapped, unmapped, freed).
     fn remapped(&mut self, span: Span) {
-        self.desc_seen.remove(span);
+        for s in &mut self.seen {
+            s.remove(span);
+        }
     }
 
     fn make_fresh(&mut self, phys: PhysSpan) {
@@ -688,6 +695,12 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     /// with neither is given whole. Granularity: the OS page with write-watch, the 64 KiB
     /// block without.
     pub fn interpreted_written(&mut self, within: Span) -> Vec<Span> {
+        self.written_for(Watcher::Desc, within)
+    }
+
+    /// [`interpreted_written`](Self::interpreted_written) for any [`Watcher`]: each is
+    /// given the writes since its own last call, apart from the others.
+    pub fn written_for(&mut self, who: Watcher, within: Span) -> Vec<Span> {
         if within.is_empty() {
             return Vec::new();
         }
@@ -702,8 +715,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         for key in keys {
             self.learn_writes(key);
         }
-        let out = self.desc_seen.gaps(within);
-        self.desc_seen.insert(within, ());
+        let seen = &mut self.seen[who as usize];
+        let out = seen.gaps(within);
+        seen.insert(within, ());
         out
     }
 
@@ -1006,14 +1020,13 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 skip.insert(s, ());
             }
         }
-        let mut buf = Vec::new();
         for part in skip.gaps(phys.span) {
             let piece = PhysSpan::new(phys.backing, part);
             let at = va + (part.start - phys.span.start);
             let t = Instant::now();
-            buf.resize(buffer_len(&self.title, part.len()), 0);
-            self.title.read(at, piece, &mut buf)?;
-            staging.push(piece, &buf);
+            // Read straight into the staging (a kept buffer: `Buffers`).
+            let title = &mut self.title;
+            staging.push_with(piece, buffer_len(title, part.len()), |out| title.read(at, piece, out))?;
             self.ranges
                 .book_mut()
                 .note_copy_in(piece, t.elapsed().as_nanos() as u64);
@@ -1027,9 +1040,11 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     fn land(&mut self, fence: Fence, phys: PhysSpan) -> Result<(), MemError> {
         let t = Instant::now();
         let before = crate::landing::totals();
-        let mut buf = vec![0; buffer_len(&self.title, phys.span.len())];
+        let mut buf = self.buffers.take(buffer_len(&self.title, phys.span.len()));
         self.card.read_back(fence, phys, &mut buf)?;
-        self.write_title(phys, &buf)?;
+        let written = self.write_title(phys, &buf);
+        self.buffers.give(buf);
+        written?;
         // Newer than anything left on the card there.
         self.drop_on_card(phys);
         self.ranges
@@ -1305,8 +1320,11 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         let t = Instant::now();
         let before = crate::landing::totals();
         let over = PhysSpan::new(backing, Span::new(first.start, last.end));
-        let mut buf = vec![0; buffer_len(&self.title, over.span.len())];
-        self.card.read_back(fence, over, &mut buf)?;
+        let mut buf = self.buffers.take(buffer_len(&self.title, over.span.len()));
+        if let Err(e) = self.card.read_back(fence, over, &mut buf) {
+            self.buffers.give(buf);
+            return Err(e);
+        }
         // Newer than anything left on the card there (before the write: the fresh marking
         // looks at what stays on the card).
         if let Some(m) = self.on_card.get_mut(&backing)
@@ -1317,6 +1335,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             }
         }
         let written = self.write_title_parts(over, &buf, parts);
+        self.buffers.give(buf);
         for key in keys_in_order(backing, parts) {
             self.apply_guard(key);
         }
@@ -1846,6 +1865,11 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         self.space.resolve(within).ok()?;
         Some(Self::interpreted_written(self, within))
     }
+
+    fn written_for(&mut self, who: Watcher, within: Span) -> Option<Vec<Span>> {
+        self.space.resolve(within).ok()?;
+        Some(Self::written_for(self, who, within))
+    }
 }
 
 impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
@@ -1942,7 +1966,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         if check.is_some() {
             self.check_due = false;
         }
-        let mut staging = Staging::new(sub.fence);
+        let mut staging = Staging::reusing(sub.fence, self.buffers.take(0));
         for (backing, pieces) in wanted {
             for (span, via) in pieces {
                 self.copy_in(via.0, PhysSpan::new(backing, span), &mut staging)?;
@@ -1951,7 +1975,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         if let Some(wanted) = check {
             self.check_against_card(sub.fence, &wanted, &staging);
         }
-        if !staging.is_empty() {
+        if staging.is_empty() {
+            self.buffers.give(staging.into_bytes());
+        } else {
             let staging = Arc::new(staging);
             self.card.upload_staged(&staging)?;
             self.stats.staged_live += staging.len() as u64;
@@ -2187,6 +2213,10 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         {
             if let Some(st) = self.staged.pop_front() {
                 self.stats.staged_live -= st.len() as u64;
+                // Kept for a later staging once no one else holds it.
+                if let Ok(st) = Arc::try_unwrap(st) {
+                    self.buffers.give(st.into_bytes());
+                }
             }
         }
         self.land_passed()
@@ -2202,13 +2232,21 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         }
         // The card has run this submission's copies (on its queue, before it).
         let live = &mut self.stats.staged_live;
+        let mut gone = Vec::new();
         self.staged.retain(|st| {
             let keep = st.fence != fence;
             if !keep {
                 *live -= st.len() as u64;
+                gone.push(Arc::clone(st));
             }
             keep
         });
+        // Kept for a later staging once no one else holds them.
+        for st in gone {
+            if let Ok(st) = Arc::try_unwrap(st) {
+                self.buffers.give(st.into_bytes());
+            }
+        }
         self.land_passed()
     }
 }

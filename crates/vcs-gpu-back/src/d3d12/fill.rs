@@ -61,6 +61,75 @@ use super::{D3d12Host, buffer};
 pub const REFRESH_BYTES: u64 = 64 << 20;
 /// The worker starts a pass over the filled textures at most this often.
 pub const PASS_EVERY: Duration = Duration::from_millis(200);
+/// What `mem` says of title spans (first byte, end): for each, whether it may have been
+/// written since the last question (`vcs_mem::Mem::written_for`, the fills' own record:
+/// CPU writes seen by guards or write-watch, the kernel's writes such as the reads the HLE
+/// performs for the title's storage requests, the card's writes, changes of mapping).
+pub type Written = dyn Fn(&[(u64, u64)]) -> Vec<bool> + Send + std::marker::Sync;
+
+/// `VCSTORE_FILL_WRITTEN=1` (off by default; a path being measured): the worker hashes only
+/// the copies whose title bytes `mem` says may have been written since it last asked
+/// ([`Written`], installed by the program); the others keep their last fill.
+#[must_use]
+pub fn written_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VCSTORE_FILL_WRITTEN").is_some_and(|v| v == "1"))
+}
+
+/// `VCSTORE_FILL_HASH_MBPS=<n>` (unset by default; a path being measured): the worker
+/// hashes at most `n` MB of title bytes a second, copies a draw's table named lately first,
+/// then the others in turn from where the last pass stopped.
+#[must_use]
+pub fn hash_cap() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| std::env::var("VCSTORE_FILL_HASH_MBPS").ok().and_then(|v| v.parse::<u64>().ok()).filter(|&n| n > 0))
+}
+
+/// A copy named by a draw's table within this is hashed first under the cap.
+pub const NAMED_LATELY: Duration = Duration::from_secs(2);
+
+/// Bytes of the upload ring fills are detiled into ([`FillRing`]).
+pub const FILL_RING: u64 = 256 << 20;
+
+/// One upload buffer, mapped for its life, that fills are detiled into: space taken while
+/// a fill list is recorded, tagged with the fence value it was executed at, and free again
+/// once its queue has passed that value ([`crate::ring::Ring`]). Before it, each fill made
+/// and released an upload buffer of its own: a creation and a release of a committed
+/// resource per fill (a sixth of the submitting thread while a world loaded). A fill the
+/// ring cannot take now (larger than it, or its space still in use) gets a buffer of its
+/// own, as before (counted).
+struct FillRing {
+    buffer: ID3D12Resource,
+    mapped: *mut u8,
+    ring: crate::ring::Ring,
+    /// Regions taken by the list being recorded, tagged once it is executed.
+    recorded: Vec<u64>,
+}
+
+// SAFETY: the mapping is written only under the fill state's lock, in regions no queue
+// reads (the ring hands out a region once its last copy has run).
+unsafe impl Send for FillRing {}
+// SAFETY: as above.
+unsafe impl std::marker::Sync for FillRing {}
+
+impl FillRing {
+    fn new(host: &D3d12Host, bytes: u64) -> Option<Self> {
+        let buffer = buffer(host.device(), bytes, D3D12_HEAP_TYPE_UPLOAD).ok()?;
+        let mut mapped = std::ptr::null_mut();
+        let none = D3D12_RANGE { Begin: 0, End: 0 };
+        // SAFETY: an upload buffer of ours, mapped once for its life.
+        unsafe { buffer.Map(0, Some(&raw const none), Some(&raw mut mapped)) }.ok()?;
+        Some(Self { buffer, mapped: mapped.cast(), ring: crate::ring::Ring::new(bytes), recorded: Vec::new() })
+    }
+}
+
+/// Where a recorded fill's bytes wait for its copy: a region of the ring, or a buffer of
+/// its own.
+enum Staged {
+    Ring,
+    Own(ID3D12Resource),
+}
+
 /// Bytes of first fills per submission (the rest go with the next ones).
 pub const FILL_BYTES: u64 = 512 << 20;
 
@@ -118,6 +187,19 @@ pub struct FillCounters {
     pub view_refill_bytes: u64,
     /// Copies of image views not made: `mem` maps nothing at their address.
     pub unmapped_views: u64,
+    /// View copies released (`super::views`).
+    pub retired: u64,
+    /// Fills detiled into the upload ring, and those that took a buffer of their own (the
+    /// ring could not take them then).
+    pub ring_fills: u64,
+    pub own_buffers: u64,
+    /// The worker's copies left out of a pass, and their bytes: `mem` saw no write to them
+    /// since the last pass (`VCSTORE_FILL_WRITTEN`); over the bytes a pass may hash
+    /// (`VCSTORE_FILL_HASH_MBPS`, hashed at a later pass).
+    pub unwritten: u64,
+    pub unwritten_bytes: u64,
+    pub capped: u64,
+    pub capped_bytes: u64,
 }
 
 fn ns_of(d: Duration) -> u64 {
@@ -151,6 +233,8 @@ struct Entry {
     filled: Option<(std::time::Instant, HostQueueId)>,
     /// Its console layout, worked out once.
     layout: Option<Texture>,
+    /// When a draw's table last named it (view copies).
+    named: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -158,9 +242,11 @@ struct State {
     entries: HashMap<ResourceId, Entry>,
     /// Copies made, in the order they are checked for changes.
     order: Vec<ResourceId>,
-    /// Upload buffers until their copies have run: the buffer, the queue's fence, the
-    /// value.
+    /// Upload buffers of their own (a fill the ring could not take) until their copies have
+    /// run: the buffer, the queue's fence, the value.
     uploads: Vec<(ID3D12Resource, ID3D12Fence, u64)>,
+    /// The upload ring fills are detiled into ([`FillRing`]), made at the first fill.
+    ring: Option<FillRing>,
     counters: FillCounters,
     /// Copies not filled, by reason: how many, and the first's description.
     reasons: Vec<(&'static str, u64, String)>,
@@ -179,6 +265,10 @@ struct State {
     fresh: Vec<ResourceId>,
     /// Copies whose bytes could not be read: tried again later ([`Retries`]).
     retries: Retries,
+    /// What `mem` says was written ([`Written`]), when the program installed it.
+    written: Option<Arc<Written>>,
+    /// Where the worker's next pass goes on under the cap (an index into `order`).
+    cursor: usize,
     /// Byte buffers of reads done with, used again (a video's planes are read at every
     /// submission: a fresh zeroed allocation each time faults its pages in again).
     pool: Vec<Vec<u8>>,
@@ -284,6 +374,16 @@ struct Job {
 pub const HOT: u8 = 16;
 
 impl State {
+    fn remove(&mut self, id: ResourceId) {
+        if self.entries.remove(&id).is_some_and(|e| e.made) {
+            self.order.retain(|r| *r != id);
+            self.fresh.retain(|r| *r != id);
+        }
+        self.hot.remove(&id);
+        self.unread.remove(&id);
+        self.retries.forget(id);
+    }
+
     fn unsupported(&mut self, why: &'static str, d: &TitleResourceDesc) {
         self.counters.unsupported += 1;
         match self.reasons.iter_mut().find(|r| r.0 == why) {
@@ -423,18 +523,37 @@ fn layout(d: &TitleResourceDesc) -> Result<Texture, &'static str> {
 impl ReadOnly {
     /// The title created texture `id`, which the card only reads.
     pub fn told(&self, id: ResourceId, desc: TitleResourceDesc) {
-        lock_for_title(&self.0).entries.insert(id, Entry { desc, made: false, skip: false, digest: None, bytes: 0, fill_no: 0, on_card: false, filled: None, layout: None });
+        lock_for_title(&self.0).entries.insert(id, Entry { desc, made: false, skip: false, digest: None, bytes: 0, fill_no: 0, on_card: false, filled: None, layout: None, named: None });
     }
 
     /// The title released `id`.
     pub fn forget(&self, id: ResourceId) {
-        let mut st = lock_for_title(&self.0);
-        if st.entries.remove(&id).is_some_and(|e| e.made) {
-            st.order.retain(|r| *r != id);
-            st.fresh.retain(|r| *r != id);
+        lock_for_title(&self.0).remove(id);
+    }
+
+    /// The host released view copy `id` (`super::views`).
+    pub fn retire(&self, id: ResourceId) {
+        let mut st = lock(&self.0);
+        st.remove(id);
+        st.counters.retired += 1;
+    }
+
+    /// `mem`'s record of the spans written ([`Written`]), for the worker
+    /// (`VCSTORE_FILL_WRITTEN`).
+    pub fn set_written(&self, written: Arc<Written>) {
+        lock(&self.0).written = Some(written);
+    }
+
+    /// Draws' tables named copies `ids` now: hashed first under the cap
+    /// (`VCSTORE_FILL_HASH_MBPS`).
+    pub fn named(&self, ids: &[ResourceId]) {
+        let now = Instant::now();
+        let mut st = lock(&self.0);
+        for id in ids {
+            if let Some(e) = st.entries.get_mut(id) {
+                e.named = Some(now);
+            }
         }
-        st.unread.remove(&id);
-        st.retries.forget(id);
     }
 
     /// Texture `id` is written on the card: not filled again once filled.
@@ -530,6 +649,9 @@ impl ReadOnly {
             let done = unsafe { f.GetCompletedValue() };
             done < *v
         });
+        if let Some(r) = st.ring.as_mut() {
+            r.ring.free(|f| host.completed(f));
+        }
         // First fills, then a turn of the change check.
         let mut todo: Vec<(ResourceId, Texture, Vec<u8>, u64, bool)> = Vec::new();
         let mut budget = FILL_BYTES;
@@ -633,6 +755,9 @@ impl ReadOnly {
             }
             return;
         };
+        if st.ring.is_none() {
+            st.ring = FillRing::new(host, FILL_RING);
+        }
         let mut any = false;
         for (id, t, bytes, d, again) in todo {
             let Some(res) = host.resource(id) else {
@@ -642,13 +767,19 @@ impl ReadOnly {
                 }
                 continue;
             };
-            let recorded = record(host, &mut rec, id, &res, &t, &bytes);
+            let recorded = record(host, &mut rec, id, &res, &t, &bytes, st.ring.as_mut());
             let len = bytes.len() as u64;
             give_buffer(&mut st.pool, bytes);
             match recorded {
-                Ok(upload) => {
+                Ok(staged) => {
                     any = true;
-                    st.uploads.push((upload, host.queue(queue).fence.clone(), 0));
+                    match staged {
+                        Staged::Ring => st.counters.ring_fills += 1,
+                        Staged::Own(upload) => {
+                            st.uploads.push((upload, host.queue(queue).fence.clone(), 0));
+                            st.counters.own_buffers += 1;
+                        }
+                    }
                     if let Some(e) = st.entries.get_mut(&id) {
                         e.digest = Some(d);
                         e.bytes = len;
@@ -684,11 +815,16 @@ impl ReadOnly {
                 }
             }
         }
-        let Ok(list) = host.close(rec) else { return };
-        if !any {
-            return;
+        // The ring's regions are tagged with the value the list ran at; a list that did not
+        // run frees them at once (value 0 has passed).
+        let fence = host.queue_fence(queue);
+        let value = host.close(rec).ok().filter(|_| any).and_then(|list| host.execute(queue, vec![list]).ok());
+        if let Some(r) = st.ring.as_mut() {
+            for id in std::mem::take(&mut r.recorded) {
+                r.ring.tag(id, (fence, value.unwrap_or(0)));
+            }
         }
-        if let Ok(value) = host.execute(queue, vec![list]) {
+        if let Some(value) = value {
             for u in st.uploads.iter_mut().filter(|u| u.2 == 0) {
                 u.2 = value;
             }
@@ -703,23 +839,36 @@ fn check_loop(state: &Weak<Mutex<State>>) {
     loop {
         let start = Instant::now();
         let Some(st) = state.upgrade() else { return };
-        let jobs: Vec<Job> = {
+        let (all, written, named, cursor) = {
             let g = lock(&st);
-            g.order
-                .iter()
-                .filter(|id| !g.hot.contains_key(id))
-                .filter_map(|id| {
-                    let e = g.entries.get(id)?;
-                    let digest = e.digest.filter(|_| !e.on_card && !e.skip && e.bytes > 0)?;
-                    Some(Job { id: *id, address: e.desc.address, bytes: e.bytes, digest, fill_no: e.fill_no })
-                })
-                .collect()
+            let all = jobs(&g);
+            let named: Vec<bool> = all.iter().map(|j| g.entries.get(&j.id).and_then(|e| e.named).is_some_and(|t| t.elapsed() < NAMED_LATELY)).collect();
+            (all, g.written.clone(), named, g.cursor)
         };
+        // Asked of `mem` outside the state's lock, a few hundred at a time (each answer
+        // holds `mem`'s lock).
+        let maybe: Vec<bool> = match written.filter(|_| written_on()) {
+            Some(w) => all.chunks(256).flat_map(|c| {
+                let spans: Vec<(u64, u64)> = c.iter().map(|j| (j.address, j.address + j.bytes)).collect();
+                let mut a = w(&spans);
+                a.resize(c.len(), true);
+                a
+            }).collect(),
+            None => vec![true; all.len()],
+        };
+        let budget = hash_cap().map(|mbps| mbps * 1_000_000 * PASS_EVERY.as_millis() as u64 / 1000);
+        let pick = pick(&all, &maybe, &named, budget, cursor);
+        let jobs: Vec<Job> = pick.jobs.iter().map(|&k| all[k]).collect();
         let (found, checked, bytes) = check(&jobs, &mut buf, &title_read);
         let view_bytes: u64 = jobs.iter().filter(|j| is_view(j.id)).map(|j| j.bytes).sum();
         {
             let mut g = lock(&st);
             g.counters.passes += 1;
+            g.counters.unwritten += pick.unwritten.0;
+            g.counters.unwritten_bytes += pick.unwritten.1;
+            g.counters.capped += pick.capped.0;
+            g.counters.capped_bytes += pick.capped.1;
+            g.cursor = pick.cursor;
             g.counters.worker_checked += checked;
             g.counters.worker_bytes += bytes;
             g.counters.worker_view_bytes += view_bytes;
@@ -730,6 +879,76 @@ fn check_loop(state: &Weak<Mutex<State>>) {
         drop(st);
         std::thread::sleep(PASS_EVERY.saturating_sub(start.elapsed()).max(Duration::from_millis(1)));
     }
+}
+
+/// What a pass of the worker hashes ([`pick`]).
+struct Pick {
+    /// Indices into the pass's jobs.
+    jobs: Vec<usize>,
+    /// Left out, not written since the last pass: copies, bytes.
+    unwritten: (u64, u64),
+    /// Left out over the pass's bytes: copies, bytes.
+    capped: (u64, u64),
+    /// Where the next pass goes on.
+    cursor: usize,
+}
+
+/// The jobs of a pass to hash: those `maybe` written, within `budget` bytes if any (those
+/// `named` lately first, then the others in turn from `cursor`; a pass always takes at
+/// least one).
+fn pick(all: &[Job], maybe: &[bool], named: &[bool], budget: Option<u64>, cursor: usize) -> Pick {
+    let mut out = Pick { jobs: Vec::new(), unwritten: (0, 0), capped: (0, 0), cursor: 0 };
+    let mut wanted: Vec<usize> = Vec::new();
+    for (k, j) in all.iter().enumerate() {
+        if maybe.get(k).copied().unwrap_or(true) {
+            wanted.push(k);
+        } else {
+            out.unwritten.0 += 1;
+            out.unwritten.1 += j.bytes;
+        }
+    }
+    let Some(budget) = budget else {
+        out.jobs = wanted;
+        return out;
+    };
+    let n = all.len().max(1);
+    let start = cursor % n;
+    // Named lately first, then the rest from the cursor round.
+    let mut order: Vec<usize> = wanted.iter().copied().filter(|&k| named.get(k).copied().unwrap_or(false)).collect();
+    let mut rest: Vec<usize> = wanted.iter().copied().filter(|&k| !named.get(k).copied().unwrap_or(false)).collect();
+    rest.sort_by_key(|&k| (k + n - start) % n);
+    order.extend(rest);
+    let mut used = 0u64;
+    let mut last = None;
+    for k in order {
+        let b = all[k].bytes;
+        if !out.jobs.is_empty() && used + b > budget {
+            out.capped.0 += 1;
+            out.capped.1 += b;
+            continue;
+        }
+        used += b;
+        out.jobs.push(k);
+        if !named.get(k).copied().unwrap_or(false) {
+            last = Some(k);
+        }
+    }
+    out.cursor = last.map_or(start, |k| k + 1);
+    out
+}
+
+/// The filled copies for the worker to hash (not changing lately, not written on the
+/// card).
+fn jobs(g: &State) -> Vec<Job> {
+    g.order
+        .iter()
+        .filter(|id| !g.hot.contains_key(id))
+        .filter_map(|id| {
+            let e = g.entries.get(id)?;
+            let digest = e.digest.filter(|_| !e.on_card && !e.skip && e.bytes > 0)?;
+            Some(Job { id: *id, address: e.desc.address, bytes: e.bytes, digest, fill_no: e.fill_no })
+        })
+        .collect()
 }
 
 /// One pass of the worker over `jobs`, reading with `read` into `buf`: the copies whose
@@ -791,8 +1010,17 @@ fn read(st: &mut State, id: ResourceId) -> Option<(Texture, Vec<u8>, u64)> {
     Some((t, bytes, d))
 }
 
-/// Records the fill of `res` from `bytes` (laid out as `t`); the upload buffer it reads.
-fn record(host: &D3d12Host, rec: &mut super::D3d12Rec, id: ResourceId, res: &ID3D12Resource, texture: &Texture, bytes: &[u8]) -> Result<ID3D12Resource, &'static str> {
+/// Records the fill of `res` from `bytes` (laid out as `t`), detiled into a region of
+/// `ring` if it has room, else into an upload buffer of its own; where the bytes wait.
+fn record(
+    host: &D3d12Host,
+    rec: &mut super::D3d12Rec,
+    id: ResourceId,
+    res: &ID3D12Resource,
+    texture: &Texture,
+    bytes: &[u8],
+    ring: Option<&mut FillRing>,
+) -> Result<Staged, &'static str> {
     let device = host.device();
     // SAFETY: a resource of ours.
     let d = unsafe { res.GetDesc() };
@@ -819,12 +1047,30 @@ fn record(host: &D3d12Host, rec: &mut super::D3d12Rec, id: ResourceId, res: &ID3
         .max()
         .unwrap_or(0);
     let total = total.max(end);
-    let upload = buffer(device, total.max(256), D3D12_HEAP_TYPE_UPLOAD).map_err(|_| "no upload buffer")?;
-    let mut p = std::ptr::null_mut();
-    // SAFETY: an upload buffer of ours, mapped once and written before the copy runs.
-    unsafe { upload.Map(0, None, Some(&raw mut p)) }.map_err(|_| "no upload buffer")?;
-    // SAFETY: the mapping is `total` bytes long.
-    let out = unsafe { std::slice::from_raw_parts_mut(p.cast::<u8>(), usize::try_from(total).map_err(|_| "too large")?) };
+    let len = usize::try_from(total).map_err(|_| "too large")?;
+    // A region of the ring (placed footprints start on 512 bytes), else a buffer of its own.
+    let region = ring.and_then(|r| {
+        let region = r.ring.alloc(total.max(256), u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)).ok()?;
+        // Tagged with the list's fence whatever happens below (an untagged region would
+        // hold the ring).
+        r.recorded.push(region.id);
+        Some((r.buffer.clone(), region.offset, r.mapped))
+    });
+    let (upload, base, p, staged) = if let Some((b, offset, mapped)) = region {
+        // SAFETY: the region lies in the ring's mapping (its offset fits: the ring is
+        // smaller than the address space).
+        let p = unsafe { mapped.add(offset as usize) };
+        (b, offset, p, Staged::Ring)
+    } else {
+        let b = buffer(device, total.max(256), D3D12_HEAP_TYPE_UPLOAD).map_err(|_| "no upload buffer")?;
+        let mut p = std::ptr::null_mut();
+        // SAFETY: an upload buffer of ours, mapped once and written before the copy runs.
+        unsafe { b.Map(0, None, Some(&raw mut p)) }.map_err(|_| "no upload buffer")?;
+        (b.clone(), 0, p.cast::<u8>(), Staged::Own(b))
+    };
+    // SAFETY: the region (or the buffer's mapping) is `total` bytes long, and no queue reads
+    // it until the copy recorded here runs.
+    let out = unsafe { std::slice::from_raw_parts_mut(p, len) };
     for i in 0..n {
         let (mip, slice) = (i % mips, i / mips);
         let f = feet[i as usize];
@@ -865,13 +1111,14 @@ fn record(host: &D3d12Host, rec: &mut super::D3d12Rec, id: ResourceId, res: &ID3
             // SAFETY: as above, for the upload buffer (kept until the copy has run).
             pResource: unsafe { std::mem::transmute_copy(&upload) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *f },
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: base + f.Offset, ..*f } },
         };
         // SAFETY: an open list of ours; both locations are alive.
         unsafe { rec.list.CopyTextureRegion(&raw const dst, 0, 0, 0, &raw const src, None) };
     }
     host.barriers(rec, &[barrier(false)]);
-    Ok(upload)
+    drop(upload);
+    Ok(staged)
 }
 
 #[cfg(test)]
@@ -1037,6 +1284,62 @@ mod tests {
         }
         let c = ro.counters();
         assert_eq!((c.made, c.view_made), (3, 2));
+    }
+
+    /// A released view copy is gone from every list: not hashed, not checked, not filled.
+    #[test]
+    fn a_retired_view_copy_is_gone_from_every_list() {
+        let ro = ReadOnly::default();
+        let desc = TitleResourceDesc { dimension: 3, width: 4, height: 4, depth_or_array_size: 1, mip_levels: 1, format: 28, sample_count: 1, flags: 0, layout: 0, address: 0x1000 };
+        let (a, b) = (ResourceId(super::super::VIEW_TEXTURES + 1), ResourceId(super::super::VIEW_TEXTURES + 2));
+        for id in [a, b] {
+            ro.told(id, desc);
+            ro.made(id);
+            let mut st = lock(&ro.0);
+            let e = st.entries.get_mut(&id).expect("told");
+            e.digest = Some(7);
+            e.bytes = 64;
+        }
+        lock(&ro.0).hot.insert(b, HOT);
+        ro.retire(b);
+        assert_eq!(jobs(&lock(&ro.0)).iter().map(|j| j.id).collect::<Vec<_>>(), vec![a]);
+        let st = lock(&ro.0);
+        assert!(!st.entries.contains_key(&b) && !st.order.contains(&b) && !st.hot.contains_key(&b));
+        assert_eq!(st.counters.retired, 1);
+    }
+
+    fn job(id: u32, bytes: u64) -> Job {
+        Job { id: ResourceId(id), address: u64::from(id) << 20, bytes, digest: 0, fill_no: 1 }
+    }
+
+    /// A pass hashes only the copies `mem` says may have been written; with a cap, those a
+    /// draw named lately first, then the others in turn, every copy within a few passes.
+    #[test]
+    fn a_pass_hashes_the_written_copies_and_the_named_first_under_the_cap() {
+        let all: Vec<Job> = (0..10).map(|i| job(i, 100)).collect();
+        let maybe: Vec<bool> = (0..10).map(|i| i != 3).collect();
+        let none = vec![false; 10];
+        let p = pick(&all, &maybe, &none, None, 0);
+        assert_eq!(p.jobs, vec![0, 1, 2, 4, 5, 6, 7, 8, 9], "not written: left out");
+        assert_eq!(p.unwritten, (1, 100));
+        // A cap of 300 bytes: copy 7, named lately, first; then in turn from the cursor.
+        let mut named = none.clone();
+        named[7] = true;
+        let p = pick(&all, &[true; 10], &named, Some(300), 0);
+        assert_eq!(p.jobs, vec![7, 0, 1]);
+        assert_eq!(p.capped, (7, 700));
+        let mut seen: std::collections::HashSet<usize> = p.jobs.iter().copied().collect();
+        let mut cursor = p.cursor;
+        for _ in 0..4 {
+            let p = pick(&all, &[true; 10], &named, Some(300), cursor);
+            assert_eq!(p.jobs[0], 7, "the named one at every pass");
+            seen.extend(p.jobs.iter().copied());
+            cursor = p.cursor;
+        }
+        assert_eq!(seen.len(), 10, "every copy within a few passes");
+        // A copy larger than the cap is still hashed when it comes first.
+        let big = vec![job(1, 1000)];
+        assert_eq!(pick(&big, &[true], &[false], Some(300), 0).jobs, vec![0]);
     }
 
     #[test]
