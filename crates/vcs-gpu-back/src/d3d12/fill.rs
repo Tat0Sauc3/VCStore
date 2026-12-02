@@ -774,23 +774,24 @@ impl ReadOnly {
             }
         }
         // Copies last filled all zero: a few words each; one written is read whole and
-        // filled again, and is hot from then on.
+        // filled again, and is hot from then on. Probed whatever `mem` says was written
+        // (`VCSTORE_FILL_WRITTEN` steers the worker only): a write `mem` does not see (a
+        // decoder's) is still found at the next submission. Hot copies are read whole
+        // above already.
         let zeros: Vec<(ResourceId, u64, u64)> = st
             .order
             .iter()
+            .filter(|id| !st.hot.contains_key(id))
             .filter_map(|id| st.entries.get(id).filter(|e| e.zero && !e.on_card && !e.skip).map(|e| (*id, e.desc.address, e.bytes)))
             .filter(|z| !todo.iter().any(|t| t.0 == z.0))
             .collect();
-        let none = PhysSpan::new(Backing::Pages, Span::new(0, 0));
-        let title = |at: u64, out: &mut [u8]| vcs_mem::win::ProcessTitle.read(at, none, out).is_ok();
         let probing = Instant::now();
         let mut written = Vec::new();
         for (id, address, bytes) in zeros {
             st.counters.probes += 1;
-            if !probe(address, bytes, &title) {
-                continue;
+            if probe(address, bytes, &title_read) {
+                written.push(id);
             }
-            written.push(id);
         }
         st.counters.probe_ns = st.counters.probe_ns.saturating_add(ns_of(probing.elapsed()));
         for id in written {
