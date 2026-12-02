@@ -1096,6 +1096,34 @@ fn desc_is_told_what_was_written_and_reads_without_a_fault() {
     }
 }
 
+/// A block the card left in many small runs (a world's first streaming writes) lands with
+/// one read of the card when the title first touches it, not one read per run: each read
+/// waits for the card, and a fault on such a block held `mem`'s lock a frame's time per
+/// run (a video stalled for 150 ms).
+#[test]
+fn a_fault_lands_a_blocks_many_small_runs_with_one_read_of_the_card() {
+    let mut sc = Script::default();
+    let heap = s(0x70 * P, 0x74 * P);
+    let block = heap.start + P;
+    // 64 runs of 0x10 bytes, 0x100 apart, all in one block.
+    let runs: Vec<Span> = (0..64).map(|i| s(block + i * 0x100, block + i * 0x100 + 0x10)).collect();
+    sc.push(Event::Allocate(heap, unknown()));
+    for _ in 0..5 {
+        // The CPU writes the heap and the card writes the runs in the same frame: S.
+        sc.push(Event::CpuWrite(s(heap.start, heap.start + 0x100)));
+        sc.use_(&[heap], &runs);
+    }
+    sc.push(Event::CpuRead(s(block + 0x20, block + 0x30)));
+    let (_, m, _) = run(&sc, QUIET, true);
+    let ms = m.stats();
+    assert_eq!(ms.left_on_card, 5 * 64 * 0x10, "{ms:?}");
+    assert_eq!(
+        (ms.faults, ms.landed_on_fault, ms.card_reads_now),
+        (1, 64 * 0x10, 1),
+        "one fault, every run landed, one read of the card: {ms:?}"
+    );
+}
+
 #[test]
 fn s_bytes_the_card_wrote_wait_on_the_card_for_their_first_reader() {
     let mut sc = Script::default();

@@ -199,6 +199,10 @@ fn keys_of(phys: PhysSpan) -> impl Iterator<Item = Key> {
 /// ([`ClassMem::same_as_card`]) only when those are at most this many times the runs'.
 const COMPARE_GAPS: u64 = 4;
 
+/// Runs left on the card that lie within this many bytes are landed with one read of the
+/// card ([`ClassMem::land_on_card_together`]); farther apart, one read each.
+const ONE_READ: u64 = 1 << 20;
+
 /// Each view of `views` (as [`AddressSpace::views_of`] gives them), with the parts of
 /// its physical piece no view before it shows: a byte shown through several views
 /// (aliases) is written once, through the first. Views that show disjoint pieces (a
@@ -300,6 +304,8 @@ pub struct MechStats {
     pub unchanged: u64,
     /// Bytes landed by a fault (a title access to bytes left on the card).
     pub landed_on_fault: u64,
+    /// Reads of the card's current copy that landing bytes left on it took.
+    pub card_reads_now: u64,
     /// Bytes our own code read from the card's copy.
     pub card_reads: u64,
     /// Bytes in stagings of submissions still in flight.
@@ -614,11 +620,18 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         if let Some(fence) = need {
             self.retire(fence)?;
         }
-        for part in self.on_card_parts(phys) {
+        let parts = self.on_card_parts(phys);
+        if let (true, Some(first), Some(last)) = (parts.len() > 1, parts.first(), parts.last())
+            && last.end - first.start <= ONE_READ
+        {
+            return self.land_on_card_together(phys, &parts, access);
+        }
+        for part in parts {
             let piece = PhysSpan::new(phys.backing, part);
             let t = Instant::now();
             let mut buf = vec![0; buffer_len(&self.title, part.len())];
             self.card.read_now(piece, &mut buf)?;
+            self.stats.card_reads_now += 1;
             if let Some(m) = self.on_card.get_mut(&phys.backing) {
                 m.remove(part);
             }
@@ -626,6 +639,52 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             self.ranges
                 .book_mut()
                 .note_copy_out(piece, t.elapsed().as_nanos() as u64);
+            self.stats.landed_on_fault += part.len();
+            match access {
+                Some(false) => {
+                    self.ranges.observe(piece, Seen::CpuRead);
+                }
+                Some(true) => {
+                    self.ranges.observe(piece, Seen::CpuWrote { streak: 1 });
+                }
+                None => {}
+            }
+        }
+        for key in keys_of(phys) {
+            self.apply_guard(key);
+        }
+        Ok(())
+    }
+
+    /// [`land_on_card`](Self::land_on_card) of the runs `parts` (sorted, disjoint, within
+    /// [`ONE_READ`]) of `phys`'s backing: one read of the card's copy over all of them,
+    /// then the runs written together ([`write_title_parts`](Self::write_title_parts)).
+    /// Each read of the card now waits for the card: a fault on a block the card left in
+    /// hundreds of small runs read them one by one, a frame's time each, under `mem`'s
+    /// lock (a video stalled while a world started loading).
+    fn land_on_card_together(&mut self, phys: PhysSpan, parts: &[Span], access: Option<bool>) -> Result<(), MemError> {
+        let (Some(first), Some(last)) = (parts.first(), parts.last()) else {
+            return Ok(());
+        };
+        let t = Instant::now();
+        let over = PhysSpan::new(phys.backing, Span::new(first.start, last.end));
+        let mut buf = self.buffers.take(buffer_len(&self.title, over.span.len()));
+        if let Err(e) = self.card.read_now(over, &mut buf) {
+            self.buffers.give(buf);
+            return Err(e);
+        }
+        self.stats.card_reads_now += 1;
+        if let Some(m) = self.on_card.get_mut(&phys.backing) {
+            for &p in parts {
+                m.remove(p);
+            }
+        }
+        let written = self.write_title_parts(over, &buf, parts);
+        self.buffers.give(buf);
+        written?;
+        self.ranges.book_mut().note_copy_out_parts(phys.backing, parts, t.elapsed().as_nanos() as u64);
+        for &part in parts {
+            let piece = PhysSpan::new(phys.backing, part);
             self.stats.landed_on_fault += part.len();
             match access {
                 Some(false) => {
@@ -925,8 +984,9 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 .filter_map(|(part, ())| m.get(part.start).map(|(run, ())| run))
                 .collect()
         });
-        for run in runs {
-            self.land_on_card(PhysSpan::new(key.0, run), Some(write))?;
+        // All of them in one landing (one read of the card where they lie close).
+        if let (Some(first), Some(last)) = (runs.first(), runs.last()) {
+            self.land_on_card(PhysSpan::new(key.0, Span::new(first.start, last.end)), Some(write))?;
         }
         if write && b.phase != Phase::Open {
             let cold = b.phase == Phase::Cold;
