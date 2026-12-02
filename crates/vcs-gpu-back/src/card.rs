@@ -1073,6 +1073,12 @@ impl vcs_desc::d3d12::Resolve for CardResolve {
         if let Some(t) = self.textures.as_ref().and_then(|t| t(address)) {
             return Some(t);
         }
+        self.buffer(address)
+    }
+
+    /// The window buffer, past the title's textures: a buffer view of a texture's bytes
+    /// reads and writes the card's copy of title memory.
+    fn buffer(&self, address: u64) -> Option<(ID3D12Resource, vcs_desc::views::HostResource)> {
         let (buffer, start, bytes) = self.card.view_buffer(address)?;
         Some((buffer, vcs_desc::views::HostResource { address: start, bytes, texture: None }))
     }
