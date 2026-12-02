@@ -115,7 +115,23 @@ struct ValuesOf<'a, O>(&'a O, std::cell::RefCell<&'a mut Vec<u64>>);
 
 impl<O: HostObjects> binding::Values for ValuesOf<'_, O> {
     fn table_offset(&self, handle: u64, ask: &TableAsk) -> Result<u32, Skip> {
-        self.0.table_offset(handle, ask, &mut self.1.borrow_mut())
+        let mut held = self.1.borrow_mut();
+        let before = held.len();
+        let r = self.0.table_offset(handle, ask, &mut held);
+        // Where the table went (`crate::marker`): a hold pushed means a run of the ring.
+        let ring = held.len() > before;
+        crate::marker::add(|t| {
+            use std::fmt::Write as _;
+            let at = match &r {
+                Ok(o) => format!("{} {}", if ring { "ring" } else { "direct" }, o / 32),
+                Err(e) => format!("not bound ({e})"),
+            };
+            let _ = write!(t, " table {handle:#x}: {at}, {}{}", ask.entries, if ask.exact { "" } else { "+" });
+            if !ask.written.is_empty() {
+                let _ = write!(t, " written {:?}", ask.written);
+            }
+        });
+        r
     }
     fn gpu_address(&self, addr: u64) -> Result<u64, Skip> {
         self.0.gpu_address(addr).ok_or(NO_CARD_COPY)
@@ -266,30 +282,44 @@ fn kernels(device: &ID3D12Device) -> Result<Kernels, String> {
     }
 }
 
-/// Shader-visible heaps of this module's own, for lists the host opened without the
-/// title's: a view heap and a sampler heap of one null slot each. A root signature
-/// whose shaders index the heaps directly (every translated pipeline's) may only be set
-/// once a view heap and a sampler heap are bound; until `desc` fills the host's view
-/// heap with the title's descriptors, these stand in (a shader that reads them reads
-/// nulls).
+/// Shader-visible heaps of this module's own: a view heap of one null slot, for lists
+/// the host opened without the title's, and the sampler heap every list binds. A root
+/// signature whose shaders index the heaps directly (every translated pipeline's) may
+/// only be set once a view heap and a sampler heap are bound; until `desc` fills the
+/// host's view heap with the title's descriptors, the view heap stands in (a shader
+/// that reads it reads nulls).
+///
+/// **The sampler heap holds [`OWN_SAMPLERS`] samplers, every one the default** (point
+/// filtering, clamped, every level). Translated shaders pick a sampler by an index they
+/// compute from the title's data and clamp it only to the sampler heap's direct bound
+/// (`vcs_shader::emit::direct_bounds`: 1024 by default), as if the title's samplers were
+/// laid out on a host heap of every host's size (`vcs_desc::HOST_SAMPLERS`). The title's
+/// samplers are not placed there yet, so each index must still find a sampler: with a
+/// heap of one, every index from 1 read past the heap's end, which is undefined, and an
+/// NVIDIA card hung on the first frame that drew with such an index (a device removed by
+/// a timeout, at a 30-index draw with no loop).
 struct OwnHeaps {
     views: ID3D12DescriptorHeap,
     samplers: ID3D12DescriptorHeap,
 }
 
+/// Samplers in [`OwnHeaps`]'s sampler heap: every host's shader-visible sampler heap size
+/// (`vcs_desc::HOST_SAMPLERS`), past any bound translated shaders clamp a sampler index to.
+pub const OWN_SAMPLERS: u32 = 2048;
+
 fn own_heaps(device: &ID3D12Device) -> Result<OwnHeaps, String> {
-    let heap = |kind| {
+    let heap = |kind, n| {
         let desc = D3D12_DESCRIPTOR_HEAP_DESC {
             Type: kind,
-            NumDescriptors: 1,
+            NumDescriptors: n,
             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
             NodeMask: 0,
         };
         // SAFETY: plain object creation.
         unsafe { device.CreateDescriptorHeap::<ID3D12DescriptorHeap>(&raw const desc) }.map_err(|e| e.to_string())
     };
-    let views = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)?;
-    let samplers = heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER)?;
+    let views = heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1)?;
+    let samplers = heap(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, OWN_SAMPLERS)?;
     let null = D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_FLOAT,
         ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -309,10 +339,15 @@ fn own_heaps(device: &ID3D12Device) -> Result<OwnHeaps, String> {
         MaxLOD: f32::MAX,
         ..Default::default()
     };
-    // SAFETY: the first slot of each heap of ours; a null view needs no resource.
+    // SAFETY: the slots of our heaps (`OWN_SAMPLERS` samplers, one stride apart); a null
+    // view needs no resource.
     unsafe {
         device.CreateShaderResourceView(None, Some(&raw const null), views.GetCPUDescriptorHandleForHeapStart());
-        device.CreateSampler(&raw const sampler, samplers.GetCPUDescriptorHandleForHeapStart());
+        let start = samplers.GetCPUDescriptorHandleForHeapStart();
+        let stride = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) as usize;
+        for k in 0..OWN_SAMPLERS as usize {
+            device.CreateSampler(&raw const sampler, D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + k * stride });
+        }
     }
     Ok(OwnHeaps { views, samplers })
 }
@@ -439,8 +474,13 @@ impl<O: HostObjects> D3d12Commands<O> {
     /// holds of the host tables made for it go to `held`.
     fn roots(&self, list: &ID3D12GraphicsCommandList, state: &State, bind: Bind, held: &mut Vec<u64>) -> Result<Option<Arc<Binding>>, Skip> {
         let o = &self.objects;
-        let pipeline = state.pipeline.ok_or(Skip::Missing("pipeline (none set)"))?;
-        let pipeline = o.pipeline(pipeline)?;
+        let id = state.pipeline.ok_or(Skip::Missing("pipeline (none set)"))?;
+        let pipeline = o.pipeline(id)?;
+        crate::marker::add(|t| {
+            use std::fmt::Write as _;
+            let shaders = pipeline.root.as_ref().map_or("", |(_, b)| b.name.as_str());
+            let _ = write!(t, " pipeline {} [{shaders}]", id.0);
+        });
         let compute = bind == Bind::Compute;
         let (root, binding) = if let Some((root, binding)) = pipeline.root {
             (root, Some(binding))
@@ -581,7 +621,13 @@ impl<O: HostObjects> D3d12Commands<O> {
         if v.table {
             // A one-view table: a slot in the shader-visible heap the lists are opened
             // with, which `desc` fills.
-            return self.objects.root_table(v.kind, address, v.biased, held).map(RootAt::Table);
+            let r = self.objects.root_table(v.kind, address, v.biased, held);
+            crate::marker::add(|t| {
+                use std::fmt::Write as _;
+                let at = r.as_ref().map_or_else(|e| format!("not bound ({e})"), |h| format!("gpu {:#x}", h.ptr));
+                let _ = write!(t, " one-view {:?} param {} {address:#x}: {at}", v.kind, v.param);
+            });
+            return r.map(RootAt::Table);
         }
         let gpu = self.objects.gpu_address(address).ok_or(NO_CARD_COPY)?;
         // Raw read-write views, and biased ones, from the 16 bytes below; the shader adds
@@ -622,6 +668,12 @@ impl<O: HostObjects> D3d12Commands<O> {
                 Format: DXGI_FORMAT(ib.format as i32),
             }),
         };
+        if let Some(ib) = &ib {
+            crate::marker::add(|t| {
+                use std::fmt::Write as _;
+                let _ = write!(t, " indices {} bytes format {}", ib.SizeInBytes, ib.Format.0);
+            });
+        }
         let mut vbs = Vec::new();
         for (slot, v) in &state.vertex {
             vbs.push((
@@ -694,6 +746,23 @@ impl<O: HostObjects> D3d12Commands<O> {
         drop(guard);
         Ok(())
     }
+}
+
+/// The note of the work being recorded (`crate::marker`, when on), with `op`: the list is
+/// named after its segment, the note goes to it as a marker just before the call (a
+/// breadcrumb context string in device-removed reports), and to the report's notes.
+fn mark(list: &ID3D12GraphicsCommandList, op: &Call) {
+    let Some((name, text)) = crate::marker::take(op) else {
+        return;
+    };
+    // A string of UTF-16 units with its terminator: the marker form with metadata 0.
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: an open list of ours; the string outlives the calls, which copy it.
+    unsafe {
+        let _ = list.SetName(&windows::core::HSTRING::from(name.as_str()));
+        list.SetMarker(0, Some(wide.as_ptr().cast()), (wide.len() * 2) as u32);
+    }
+    vcs_gpu_back::removed::note(&name, &text);
 }
 
 /// Sets root view `param` of `kind` at host address `gpu`.
@@ -870,6 +939,7 @@ impl<O: HostObjects> D3d12Commands<O> {
                     return Err(Skip::Unsupported("more groups in one dimension than the host runs"));
                 }
                 self.roots(list, state, Bind::Compute, held)?;
+                mark(list, &work.op);
                 // SAFETY: an open list with its compute state set just now.
                 unsafe { list.Dispatch(x, y, z) };
             }
@@ -881,6 +951,7 @@ impl<O: HostObjects> D3d12Commands<O> {
             } => {
                 // SAFETY: as above, with the graphics state set by `graphics`.
                 self.graphics(host, list, state, false, held, || unsafe {
+                    mark(list, &work.op);
                     list.DrawInstanced(vertices, instances, first_vertex, first_instance);
                 })?;
             }
@@ -893,6 +964,7 @@ impl<O: HostObjects> D3d12Commands<O> {
             } => {
                 // SAFETY: as above.
                 self.graphics(host, list, state, true, held, || unsafe {
+                    mark(list, &work.op);
                     list.DrawIndexedInstanced(indices, instances, first_index, base_vertex, first_instance);
                 })?;
             }
@@ -912,6 +984,7 @@ impl<O: HostObjects> D3d12Commands<O> {
                 };
                 // SAFETY: an open list; objects alive until it has run.
                 let run = || unsafe {
+                    mark(list, &work.op);
                     list.ExecuteIndirect(
                         &sig,
                         crate::indirect::command_count(max, None),

@@ -44,6 +44,7 @@ grep -rhoE '"VCSTORE_[A-Z0-9_]+"' crates --include=*.rs | sort -u
 - `VCSTORE_TRACE` — none. A recorded memory trace for `bench replay-trace` and the ignored replay test (`bench/src/replay_trace.rs`, `vcs-mem/tests/versions.rs`).
 - `VCSTORE_LABEL_FENCE` — off. The graph follows label waits it can evaluate instead of the CPU path (`vcs-graph/src/runner.rs`).
 - `VCSTORE_ECL_BATCH` — off, being measured. One `ExecuteCommandLists` per fence for a queue's lists (`vcs-gpu-back/src/backend.rs`).
+- `VCSTORE_DRAW_MARKERS` — off. A diagnostic: each recorded draw, dispatch and indirect execution is described (segment, counts, pipeline and shaders, where its tables were bound, each table entry decoded with the title resource behind it and that resource's host copy and fills) in a marker before the call and in the device-removed report, under the unfinished list it was recorded in, with the work the list stopped in (`vcs-gpu-front/src/marker.rs`, `vcs-gpu-back/src/removed.rs`, `vcstore/src/descs.rs`).
 
 ## Loader and CPU diagnostics (`vcs-loader`)
 
@@ -317,7 +318,7 @@ Memory, resources, mesh:
 - `VCSTORE_MESH_OUTPUT_STRICT` — off. Refuse mesh outputs that do not fit (`emit/lower.rs`).
 - `VCSTORE_STRICT_JOINS` — off. Refuse programs with approximate joins (`emit/lower.rs`).
 - `VCSTORE_SHADER_OPT` — every pass but `WIDE`. Bit set of optimisation passes; `0` none (`emit/mod.rs`).
-- `VCSTORE_SHADER_LOOP_LIMIT` — built-in (diagnostics builds). Loop iteration limit (`emit/mod.rs`).
+- `VCSTORE_SHADER_LOOP_LIMIT` — built-in. A diagnostic: one iteration limit for every translated loop, to see whether loops make a frame slow or hang the card; translates every program again (`emit/mod.rs`).
 
 Ray tracing:
 

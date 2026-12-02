@@ -187,6 +187,7 @@ pub fn binding_of(l: &vcs_res::HostLayout) -> Binding {
             .collect(),
         rects: l.rects,
         mesh: l.mesh,
+        name: l.name.clone(),
     }
 }
 
@@ -336,5 +337,18 @@ impl Encoder<D3d12Host> for DropEncoder {
     }
     fn compose(&self, _: &D3d12Host, _: &mut D3d12Rec, _: Queue, _: &[Plane], _: &mut MemUse) {
         self.compositions.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// Translated shaders clamp a sampler index they compute to the sampler heap's guard
+    /// (`vcs_desc::HostHeaps::clamps`), laid out on a heap of every host's size; the
+    /// encoder binds its own sampler heap: it must hold every slot up to that guard.
+    #[test]
+    fn the_encoders_sampler_heap_holds_the_translators_sampler_bound() {
+        let guard = vcs_desc::SamplerLayout::default().guard();
+        assert!(vcs_gpu_front::d3d12::OWN_SAMPLERS > guard);
+        assert_eq!(vcs_gpu_front::d3d12::OWN_SAMPLERS, vcs_desc::HOST_SAMPLERS);
     }
 }

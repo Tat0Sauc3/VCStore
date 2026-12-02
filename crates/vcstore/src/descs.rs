@@ -41,7 +41,9 @@
 //!   resource holding the address, from it (or from the 16 bytes below, for a biased
 //!   one) to the resource's end, in a run of the same ring ([`DescRun::root_table`]).
 //!
-//! **Not yet:** the title's samplers (the encoder binds a sampler heap of its own), and
+//! **Not yet:** the title's samplers (the encoder binds a sampler heap of its own, every
+//! slot the default sampler, as large as the host's so any index a shader computes finds
+//! one: `vcs_gpu_front::d3d12::OWN_SAMPLERS`), and
 //! descriptor tables bound by pipelines with no translation's binding (every title
 //! pipeline is translated).
 
@@ -66,6 +68,47 @@ const STAGING: u32 = 1 << 18;
 /// Entries a table outside the direct region is made with when its programs' ranges do
 /// not say how many they read (a range not declared, or unbounded).
 pub const TABLE_CAP: u32 = 64;
+
+/// Entries of a table in place shown in a draw marker, at most.
+const MARKED_ENTRIES: u32 = 16;
+
+/// A table entry in a draw marker (`VCSTORE_DRAW_MARKERS`): what its words decode to,
+/// the title resource that holds its address (`none`: no resource does) and that
+/// resource's host copy.
+fn describe_entry(w: &[u32; 8], host: &D3d12Host) -> String {
+    let held = |address: u64| {
+        vcs_device::layer().registry.resource_at(address).map_or_else(
+            || "none".to_owned(),
+            |(r, info)| format!("{r:?} {:?} {:#x}+{:#x} ({})", info.kind, info.span.start, info.span.end - info.span.start, host.copy_state(r)),
+        )
+    };
+    match vcs_desc::decode_view(*w) {
+        Ok(vcs_desc::View::Null) => "null".to_owned(),
+        Ok(vcs_desc::View::Buffer(b)) => format!(
+            "buffer {:#x} {} bytes stride {} format {} oob {} in {}",
+            b.address,
+            b.bytes(),
+            b.stride,
+            b.format,
+            b.oob_select,
+            held(b.address)
+        ),
+        Ok(vcs_desc::View::Image(i)) => format!(
+            "image {:#x} {:?} {}x{}x{} format {} mips {}-{} tiling {} in {}",
+            i.address,
+            i.dim,
+            i.width,
+            i.height,
+            i.depth,
+            i.format,
+            i.base_level,
+            i.last_level,
+            i.tiling,
+            held(i.address)
+        ),
+        Err(e) => format!("invalid {e:?}"),
+    }
+}
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -231,7 +274,13 @@ impl DescRun {
             let format = unsafe { r.GetDesc() }.Format.0 as u32;
             Some((r, vcs_desc::views::HostResource { address: view.address, bytes: 0, texture: Some(format) }))
         });
-        let resolve = CardResolve { card, textures: Some(textures), images: Some(images) };
+        // A view's generation is the number of the title resource holding its address:
+        // a texture placed where a released one was has another number, so the view
+        // cache never answers a view of the new one with the old one's host view (whose
+        // host copy is released once the card is done with it).
+        let generations: Arc<vcs_gpu_back::card::Generations> =
+            Arc::new(|address: u64| vcs_device::layer().registry.resource_at(address).map_or(0, |(id, _)| id.0));
+        let resolve = CardResolve { card, textures: Some(textures), images: Some(images), generations: Some(generations) };
         let mut dhost =
             DescHost::new(device, layout.views(), STAGING, ViewMaker { resolve }).map_err(|e| format!("the host's view heaps: {e}"))?;
         let heap = DescHeap::new(layout, &mut dhost);
@@ -290,6 +339,17 @@ impl DescRun {
         if first < direct && (!ask.exact || first + ask.entries <= direct) {
             // In place (a table whose length is not known is taken to end in the
             // direct region, as the title's heap is laid out).
+            if vcs_gpu_front::marker::on() {
+                // What the entries hold now, in the work's draw marker (the host slots
+                // hold what the last check placed).
+                let n = ask.entries.clamp(1, MARKED_ENTRIES).min(all - first);
+                let mut raw = vec![0u8; n as usize * SLOT as usize];
+                let none = PhysSpan::new(Backing::Pages, Span::new(0, 0));
+                if vcs_mem::win::ProcessTitle.read(handle, none, &mut raw).is_ok() {
+                    let words: Vec<[u32; 8]> = raw.as_chunks::<32>().0.iter().map(vcs_desc::decode::view_words).collect();
+                    self.mark_entries(&words);
+                }
+            }
             return Ok(first * SLOT as u32);
         }
         let wanted = if ask.exact { ask.entries.max(1) } else { ask.entries.max(TABLE_CAP) };
@@ -300,6 +360,8 @@ impl DescRun {
             return Err(Skip::Missing("a descriptor table outside the direct region that title memory does not hold"));
         }
         let words: Vec<[u32; 8]> = raw.as_chunks::<32>().0.iter().map(vcs_desc::decode::view_words).collect();
+        // The entries as read, in the work's draw marker (`VCSTORE_DRAW_MARKERS`).
+        self.mark_entries(&words);
         // Textures written through an entry: written on the card from now on, as the
         // direct region's (`writable`).
         for &k in &ask.written {
@@ -321,6 +383,18 @@ impl DescRun {
             }
             Err(e) => Err(Self::ring_error(&mut inner.tables, e)),
         }
+    }
+
+    /// Each of `words`, a table's entries, in the work's draw marker
+    /// (`VCSTORE_DRAW_MARKERS`): what it decodes to, the title resource holding it, and
+    /// that resource's host copy ([`D3d12Host::copy_state`]).
+    fn mark_entries(&self, words: &[[u32; 8]]) {
+        vcs_gpu_front::marker::add(|t| {
+            use std::fmt::Write as _;
+            for (k, w) in words.iter().enumerate() {
+                let _ = write!(t, " [{k}: {}]", describe_entry(w, &self.host));
+            }
+        });
     }
 
     fn ring_error(counters: &mut TableCounters, e: vcs_desc::DescError) -> Skip {
@@ -414,6 +488,11 @@ impl DescRun {
             }
             *self.direct.write().unwrap_or_else(PoisonError::into_inner) =
                 direct.map(|(b, _, n)| (b, n.min(self.layout.direct()), n));
+        }
+        // Textures added or removed since the last check: direct slots naming their bytes
+        // are made again, with the new generation (`DescHeap::resource_moved`).
+        for span in vcs_device::layer().registry.take_moved() {
+            inner.heap.resource_moved(span.start..span.end);
         }
         inner.checks += 1;
         inner.heap.begin_frame(inner.checks);
