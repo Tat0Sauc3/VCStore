@@ -343,6 +343,49 @@ impl FrameThread {
                         if let Some(d) = &desc {
                             tracing::info!("desc: {}", d.line());
                         }
+                        // The exceptions the crash handler saw (an instruction this CPU lacks
+                        // traps on each use): by place, most first.
+                        let (exceptions, full) = vcs_loader::take_exceptions();
+                        if !exceptions.is_empty() {
+                            let line: Vec<String> = exceptions
+                                .iter()
+                                .take(8)
+                                .map(|(code, _, at, bytes, rax, n)| format!("{n} x {code:#x} at {at} (bytes {bytes:08x}, rax {rax:#x})"))
+                                .collect();
+                            tracing::info!(places = exceptions.len(), table_full = full, "exceptions in the last 5 s: {}", line.join("; "));
+                        }
+                        // Where the title's main thread is (`VCSTORE_SAMPLE=1`), and the
+                        // access violations the fault handler saw.
+                        if let Some((samples, modules, pieces, waits)) = vcs_hle::sample::take() {
+                            tracing::info!(samples, ?modules, ?pieces, "the title's main thread, sampled (module hits; most-hit 64 KiB pieces: module, offset, hits)");
+                            if let Some((calls, messages)) = vcs_hle::sample::messages::take() {
+                                tracing::info!(?calls, ?messages, "the title's message calls (name, calls, total ms, longest ms; messages seen: number, count)");
+                            }
+                            if !waits.is_empty() {
+                                tracing::info!(?waits, "the title's main thread waiting in the system (caller module, caller offset, handle, time-out ms (-1 none), hits)");
+                            }
+                        }
+                        let [gaps, opened, answered, again, passed] = vcs_mem::win::handler::take_fault_counts();
+                        if gaps + opened + answered + again + passed > 0 {
+                            tracing::info!(gaps, read_only_opened = opened, no_access_answered = answered, made_again = again, passed_on = passed, "access violations in the last 5 s");
+                        }
+                        // Where the title's threads spend time in the device's methods.
+                        let times = vcs_device::timing::take();
+                        if !times.is_empty() {
+                            let line: Vec<String> = times.iter().map(|(m, n, total, most)| format!("{m}: {n} calls, {total:.0} ms, longest {most:.1} ms")).collect();
+                            tracing::info!("device methods in the last 5 s: {}", line.join("; "));
+                        }
+                        // The debug layer's errors (with `--debug-layer`): each new kind
+                        // with its text, then the counts of the last 5 s.
+                        if let Some(d) = &desc {
+                            let (new, counts) = d.debug_report();
+                            for m in new {
+                                tracing::warn!("debug layer: {m}");
+                            }
+                            if !counts.is_empty() {
+                                tracing::info!(?counts, "debug layer: errors in the last 5 s by message id");
+                            }
+                        }
                     }
                 }
             })

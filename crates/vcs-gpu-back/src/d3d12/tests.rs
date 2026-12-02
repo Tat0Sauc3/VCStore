@@ -295,7 +295,7 @@ fn device_uploads_a_staging_into_the_card_space() {
     // Twice: the second reuses a recycled list and ring space.
     for _ in 0..2 {
         let mut rec = host.open(HostKind::Direct).expect("open");
-        host.upload(&mut rec, &st).expect("upload");
+        assert_eq!(host.upload(&mut rec, &st, 0).expect("upload"), None);
         let list = host.close(rec).expect("close");
         host.execute(q, vec![list]).expect("execute");
         // The read back in a call of its own, as the backend runs uploads: the card
@@ -317,6 +317,60 @@ fn device_uploads_a_staging_into_the_card_space() {
     // SAFETY: 4096 bytes of the mapped readback buffer.
     let got = unsafe { std::slice::from_raw_parts(p.cast::<u8>(), 4096) };
     assert_eq!(got, &bytes[..]);
+    assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
+}
+
+/// A staging four times the upload ring streams through it: the host stops when the ring
+/// holds only this list's copies, the list runs, and the next one goes on from there;
+/// every byte reaches the card.
+#[test]
+fn device_streams_a_staging_larger_than_the_upload_ring() {
+    let Some(device) = device() else { return };
+    let ring = 1 << 16;
+    let host = D3d12Host::new(&device, false).expect("host").with_upload_ring(ring);
+    let len = 4 * ring as usize;
+    let card = super::buffer(&device, len as u64 + 256, D3D12_HEAP_TYPE_DEFAULT).expect("card");
+    let back = super::buffer(&device, len as u64, D3D12_HEAP_TYPE_READBACK).expect("readback");
+    host.set_card_space(Box::new(OneBuffer(card.clone())));
+    let q = host
+        .create_queue(HostKind::Direct, crate::HostPriority::Normal)
+        .expect("queue");
+    let bytes: Vec<u8> = (0..len as u32).map(|i| (i * 13 + i / 251) as u8).collect();
+    let mut st = Staging::new(vcs_mem::Fence(1));
+    // Two slices, the second the larger.
+    let cut = len / 3;
+    st.push(PhysSpan::new(Backing::Section(1), Span::new(256, 256 + cut as u64)), &bytes[..cut]);
+    st.push(PhysSpan::new(Backing::Section(1), Span::new(256 + cut as u64, 256 + len as u64)), &bytes[cut..]);
+    let st = Arc::new(st);
+    let mut from = 0;
+    let mut calls = 0;
+    loop {
+        let mut rec = host.open(HostKind::Direct).expect("open");
+        let next = host.upload(&mut rec, &st, from).expect("upload");
+        let list = host.close(rec).expect("close");
+        host.execute(q, vec![list]).expect("execute");
+        calls += 1;
+        match next {
+            Some(at) => {
+                assert!(at > from, "each call moves on");
+                from = at;
+            }
+            None => break,
+        }
+    }
+    assert!(calls >= 4, "a ring of a quarter of the staging: {calls} calls");
+    let rec = host.open(HostKind::Direct).expect("open");
+    // SAFETY: buffers of ours.
+    unsafe { rec.list.CopyBufferRegion(&back, 0, &card, 256, len as u64) };
+    let list = host.close(rec).expect("close");
+    let v = host.execute(q, vec![list]).expect("execute");
+    assert!(host.wait_cpu(&[(host.queue_fence(q), v)], Duration::from_secs(10)).unwrap());
+    let mut p = std::ptr::null_mut();
+    // SAFETY: a readback buffer of ours, after its copy finished.
+    unsafe { back.Map(0, None, Some(&raw mut p)) }.expect("map");
+    // SAFETY: `len` bytes of the mapped readback buffer.
+    let got = unsafe { std::slice::from_raw_parts(p.cast::<u8>(), len) };
+    assert!(got == &bytes[..], "every byte reached the card");
     assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
 }
 
@@ -471,6 +525,8 @@ fn device_makes_copies_of_the_textures_the_card_writes() {
         format,
         sample_count: 1,
         flags,
+        layout: 0,
+        address: 0,
     };
     let made = [
         (ResourceId(1), d(3, 28, 0x1 | 0x2_0000)),
@@ -508,8 +564,10 @@ fn device_makes_title_texture_copies_castable_to_their_size() {
     .expect("heap");
     // SAFETY: a heap of ours.
     let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
-    for (format, view) in [(65u32, 61u32), (28, 41), (10, 16)] {
-        let d = crate::resources::TitleResourceDesc { dimension: 3, width: 64, height: 64, depth_or_array_size: 1, mip_levels: 1, format, sample_count: 1, flags: 0x1 };
+    // The last: a 32-bit unsigned texture written as unordered access, read as shared-
+    // exponent colour.
+    for (format, view, flags) in [(65u32, 61u32, 0x1), (28, 41, 0x1), (10, 16, 0x1), (42, 67, 0x4)] {
+        let d = crate::resources::TitleResourceDesc { dimension: 3, width: 64, height: 64, depth_or_array_size: 1, mip_levels: 1, format, sample_count: 1, flags, layout: 0, address: 0 };
         let tex = title_texture(&device, &d).expect("made");
         assert!(vcs_desc::d3d12::facts(&tex).castable, "format {format}");
         let h = HostView {
@@ -532,8 +590,10 @@ fn device_makes_title_texture_copies_castable_to_their_size() {
         assert!(unsafe { device.GetDeviceRemovedReason() }.is_ok(), "{format} as {view}");
     }
     // Depth keeps its family: not castable, and made as before.
-    let d = crate::resources::TitleResourceDesc { dimension: 3, width: 64, height: 64, depth_or_array_size: 1, mip_levels: 1, format: 45, sample_count: 1, flags: 0x2 };
+    let d = crate::resources::TitleResourceDesc { dimension: 3, width: 64, height: 64, depth_or_array_size: 1, mip_levels: 1, format: 45, sample_count: 1, flags: 0x2, layout: 0, address: 0 };
     assert!(!vcs_desc::d3d12::facts(&title_texture(&device, &d).expect("made")).castable);
+    let errors = D3d12Host::new(&device, false).expect("host").debug_errors();
+    assert!(errors.is_empty(), "debug layer: {errors:#?}");
 }
 
 /// Render-target and depth views are checked as D3D12 checks them before they are made:
@@ -543,7 +603,7 @@ fn device_makes_title_texture_copies_castable_to_their_size() {
 fn device_refuses_target_views_d3d12_would_refuse() {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
     let Some(device) = device() else { return };
-    let d = crate::resources::TitleResourceDesc { dimension: 3, width: 64, height: 64, depth_or_array_size: 1, mip_levels: 1, format: 65, sample_count: 1, flags: 0x1 };
+    let d = crate::resources::TitleResourceDesc { dimension: 3, width: 64, height: 64, depth_or_array_size: 1, mip_levels: 1, format: 65, sample_count: 1, flags: 0x1, layout: 0, address: 0 };
     let tex = title_texture(&device, &d).expect("made");
     assert!(target_view_ok(&tex, DXGI_FORMAT(65), 0, 0).is_ok());
     assert!(target_view_ok(&tex, DXGI_FORMAT(28), 0, 0).is_err(), "32 bits over 8");
@@ -551,4 +611,203 @@ fn device_refuses_target_views_d3d12_would_refuse() {
     assert!(target_view_ok(&tex, DXGI_FORMAT(65), 0, 1).is_err());
     let castable = castable_device(&device).is_some();
     assert_eq!(target_view_ok(&tex, DXGI_FORMAT(61), 0, 0).is_ok(), castable, "R8 over A8 only when castable");
+}
+
+/// A texture the card only reads: no copy at its creation; a view's ask makes one, filled
+/// before the next submission from the title's bytes (tiled in the console's layout),
+/// detiled; when the title's bytes change, the next submissions fill it again.
+#[test]
+#[allow(clippy::many_single_char_names)]
+fn device_fills_the_copy_of_a_texture_the_card_only_reads() {
+    use crate::resources::{TitleResourceDesc, TitleResources};
+    use vcs_formats::texture::{Dimension, Texture, TextureDesc, layout_swizzle};
+    let Some(device) = device() else { return };
+    let host = D3d12Host::new(&device, false).expect("host");
+    let q = host.create_queue(HostKind::Direct, crate::HostPriority::Normal).expect("queue");
+    let (w, h) = (64u32, 32u32);
+    let tile = |seed: u8| -> (Vec<u8>, Vec<u8>) {
+        let swizzle = layout_swizzle(Dimension::Tex2d, 0, 0).expect("swizzle");
+        let mut t = Texture::new(&TextureDesc { dimension: Dimension::Tex2d, width: w, height: h, depth_or_array: 1, mips: 1, format: 28, samples: 1, swizzle }).expect("layout");
+        t.planes[0].layout.configure_xor(vcs_res::console::current().pipes());
+        let linear: Vec<u8> = (0..w * h * 4).map(|i| (i as u8).wrapping_mul(7).wrapping_add(seed)).collect();
+        let mut tiled = vec![0u8; t.size as usize];
+        t.planes[0].layout.tile(&mut tiled, 0, 0, &linear, w as usize * 4, (w * h * 4) as usize).expect("tiles");
+        (tiled, linear)
+    };
+    let (tiled, linear) = tile(1);
+    let mut title = tiled.clone();
+    let desc = TitleResourceDesc { dimension: 3, width: u64::from(w), height: h, depth_or_array_size: 1, mip_levels: 1, format: 28, sample_count: 1, flags: 0, layout: 0, address: title.as_ptr() as u64 };
+    host.created(ResourceId(9), &desc).expect("told");
+    assert!(host.resource(ResourceId(9)).is_none(), "no copy until a view names it");
+    let copy = host.read_only_copy(ResourceId(9)).expect("made on ask");
+    let back = super::buffer(&device, u64::from(256 * h), D3D12_HEAP_TYPE_READBACK).expect("readback");
+    let read = || -> Vec<u8> {
+        let rec = host.open(HostKind::Direct).expect("open");
+        // SAFETY: an open list of ours; locations borrow live resources.
+        unsafe {
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&back),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: w, Height: h, Depth: 1, RowPitch: 256 },
+                    },
+                },
+            };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&copy),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            rec.list.CopyTextureRegion(&raw const dst, 0, 0, 0, &raw const src, None);
+        }
+        let list = host.close(rec).expect("close");
+        let v = host.execute(q, vec![list]).expect("execute");
+        assert!(host.wait_cpu(&[(host.queue_fence(q), v)], Duration::from_secs(10)).unwrap());
+        let mut p = std::ptr::null_mut();
+        // SAFETY: a readback buffer of ours, after its copy finished.
+        unsafe { back.Map(0, None, Some(&raw mut p)) }.expect("map");
+        // SAFETY: the mapped buffer's bytes.
+        let got = unsafe { std::slice::from_raw_parts(p.cast::<u8>(), (256 * h) as usize) }.to_vec();
+        // SAFETY: mapped above.
+        unsafe { back.Unmap(0, None) };
+        got
+    };
+    host.before_segment(q);
+    assert_eq!(read(), linear, "filled, detiled");
+    let c = host.fill_counters();
+    assert_eq!((c.made, c.fills, c.refills, c.unsupported), (1, 1, 0, 0), "{c:?}");
+    host.before_segment(q);
+    assert_eq!(host.fill_counters().fills, 1, "unchanged: not filled again");
+    let (tiled2, linear2) = tile(99);
+    title.copy_from_slice(&tiled2);
+    host.before_segment(q);
+    assert_eq!(read(), linear2, "filled again after the title's bytes changed");
+    assert_eq!(host.fill_counters().refills, 1);
+    host.released(ResourceId(9));
+    assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
+}
+
+/// An image view the title made from memory, with no texture resource: a host texture of
+/// the view's own description (size, format, tiling mode), filled from the title's bytes,
+/// detiled; the same description asked again is the same texture.
+#[test]
+fn device_makes_and_fills_a_texture_for_an_image_view_with_no_resource() {
+    use vcs_desc::encode::{ResDim, Resource, ViewDesc, view_words};
+    use vcs_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
+    let Some(device) = device() else { return };
+    let host = D3d12Host::new(&device, false).expect("host");
+    let q = host.create_queue(HostKind::Direct, crate::HostPriority::Normal).expect("queue");
+    let (width, height) = (64u32, 64u32);
+    let mut texture = Texture::new(&TextureDesc { dimension: Dimension::Tex2d, width, height, depth_or_array: 1, mips: 1, format: 28, samples: 1, swizzle: Swizzle::SW_4KB_S }).expect("layout");
+    texture.planes[0].layout.configure_xor(vcs_res::console::current().pipes());
+    let linear: Vec<u8> = (0..width * height * 4).map(|i| (i as u8).wrapping_mul(13)).collect();
+    // Title memory: the tiled bytes at a 64 KiB boundary of a buffer of ours.
+    let mut memory = vec![0u8; texture.size as usize + 0x1_0000];
+    let skip = (memory.as_ptr() as usize).next_multiple_of(0x1_0000) - memory.as_ptr() as usize;
+    let at = &mut memory[skip..skip + texture.size as usize];
+    texture.planes[0].layout.tile(at, 0, 0, &linear, width as usize * 4, (width * height * 4) as usize).expect("tiles");
+    let address = at.as_ptr() as u64;
+    let r = Resource { address, dim: ResDim::Tex2d, width: u64::from(width), height, depth_or_array: 1, mips: 1, format: 28, samples: 1, tiling: Swizzle::SW_4KB_S.0 as u8, stencil_offset: None };
+    let words = view_words(&r, &ViewDesc::whole(&r)).expect("encoded");
+    let vcs_desc::View::Image(view) = vcs_desc::decode_view(words).expect("decoded") else { panic!("an image") };
+    let desc = fill::desc_of_view(&view).expect("described");
+    assert_eq!((desc.width, desc.height, desc.format, desc.layout, desc.address), (64, 64, 28, 0x100 | 5, address));
+    let (id, copy) = host.view_texture(desc).expect("made");
+    assert_eq!(host.view_texture(desc).expect("again").0, id, "one texture per description");
+    host.before_segment(q);
+    let back = super::buffer(&device, u64::from(256 * height), D3D12_HEAP_TYPE_READBACK).expect("readback");
+    let rec = host.open(HostKind::Direct).expect("open");
+    // SAFETY: an open list of ours; locations borrow live resources.
+    unsafe {
+        let dst = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&back),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: 0,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT_R8G8B8A8_UNORM, Width: width, Height: height, Depth: 1, RowPitch: 256 },
+                },
+            },
+        };
+        let src = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&copy),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+        };
+        rec.list.CopyTextureRegion(&raw const dst, 0, 0, 0, &raw const src, None);
+    }
+    let list = host.close(rec).expect("close");
+    let v = host.execute(q, vec![list]).expect("execute");
+    assert!(host.wait_cpu(&[(host.queue_fence(q), v)], Duration::from_secs(10)).unwrap());
+    let mut p = std::ptr::null_mut();
+    // SAFETY: a readback buffer of ours, after its copy finished.
+    unsafe { back.Map(0, None, Some(&raw mut p)) }.expect("map");
+    // SAFETY: the mapped buffer's bytes.
+    let got = unsafe { std::slice::from_raw_parts(p.cast::<u8>(), (256 * height) as usize) };
+    assert!(got == &linear[..], "filled, detiled");
+    assert_eq!(host.fill_counters().fills, 1);
+    assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
+}
+
+/// A copy whose last subresource is narrower than a row pitch (a 1 x 1 texture, mips of
+/// a small one) is filled: the upload buffer runs to the last subresource's last pitch,
+/// past the total the host gives (which ends at its last row's bytes).
+#[test]
+fn device_fills_tiny_textures_and_their_mips() {
+    use crate::resources::{TitleResourceDesc, TitleResources};
+    use vcs_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
+    let Some(device) = device() else { return };
+    let host = D3d12Host::new(&device, false).expect("host");
+    let q = host.create_queue(HostKind::Direct, crate::HostPriority::Normal).expect("queue");
+    let mut keep = Vec::new();
+    for (id, width, mips) in [(1u32, 1u32, 1u16), (2, 4, 3)] {
+        let mut t = Texture::new(&TextureDesc { dimension: Dimension::Tex2d, width, height: width, depth_or_array: 1, mips: u32::from(mips), format: 28, samples: 1, swizzle: Swizzle::SW_4KB_S }).expect("layout");
+        t.planes[0].layout.configure_xor(vcs_res::console::current().pipes());
+        let memory = vec![0x5Au8; t.size as usize + 0x1_0000];
+        let skip = (memory.as_ptr() as usize).next_multiple_of(0x1_0000) - memory.as_ptr() as usize;
+        let address = memory.as_ptr() as u64 + skip as u64;
+        let desc = TitleResourceDesc { dimension: 3, width: u64::from(width), height: width, depth_or_array_size: 1, mip_levels: mips, format: 28, sample_count: 1, flags: 0, layout: 0x105, address };
+        host.created(ResourceId(id), &desc).expect("told");
+        host.read_only_copy(ResourceId(id)).expect("made");
+        keep.push(memory);
+    }
+    host.before_segment(q);
+    let c = host.fill_counters();
+    assert_eq!((c.fills, c.unsupported), (2, 0), "{c:?} {:?}", host.fill_reasons());
+    let fence = host.queue_fence(q);
+    assert!(host.wait_cpu(&[(fence, host.executed(q))], Duration::from_secs(10)).unwrap());
+    assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
+}
+
+/// A copy of a texture the card only reads is made writable where its format allows (a
+/// shader may write it through a view the title made for that), and a copy the card
+/// writes is no longer filled again from title memory.
+#[test]
+fn device_read_only_copies_are_writable_where_the_format_allows() {
+    use crate::resources::{TitleResourceDesc, TitleResources};
+    let Some(device) = device() else { return };
+    let host = D3d12Host::new(&device, false).expect("host");
+    let q = host.create_queue(HostKind::Direct, crate::HostPriority::Normal).expect("queue");
+    let mut title = vec![7u8; 64 * 64];
+    let other = vec![7u8; 64 * 64];
+    // R8 (a movie's plane) takes writes; BC1 cannot.
+    for (id, format, at) in [(1u32, 61u32, title.as_ptr() as u64), (2, 71, other.as_ptr() as u64)] {
+        let d = TitleResourceDesc { dimension: 3, width: 64, height: 64, depth_or_array_size: 1, mip_levels: 1, format, sample_count: 1, flags: 0, layout: 0x100, address: at };
+        host.created(ResourceId(id), &d).expect("told");
+        let copy = host.read_only_copy(ResourceId(id)).expect("made");
+        // SAFETY: a resource of ours.
+        let flags = unsafe { copy.GetDesc() }.Flags;
+        assert_eq!(flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0, format == 61, "format {format}");
+    }
+    host.before_segment(q);
+    let filled = host.fill_counters().fills;
+    host.written_on_card(ResourceId(1));
+    title.fill(9);
+    for _ in 0..3 {
+        host.before_segment(q);
+    }
+    assert_eq!(host.fill_counters().fills, filled, "its title bytes changed: not filled again");
+    assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
 }

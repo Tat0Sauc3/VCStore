@@ -7,8 +7,9 @@
 //!   ([`DescRun::table_offset`], asked by the encoder).
 //! - **Views**: `vcs-desc`'s `ViewMaker` over the card side
 //!   (`vcs_gpu_back::card::CardResolve`): an address in the title's window is a view of
-//!   the window buffer, a texture the host made a copy of is a view of that copy (found
-//!   by address in the device layer's registry, then in the back end's resources).
+//!   the window buffer, a texture is a view of the host's copy of it (found by address in
+//!   the device layer's registry, then in the back end's resources; a texture the card
+//!   only reads gets its copy when a view first names it, filled from title memory).
 //! - **At each submission** (on the submitting thread, before `mem` is told of it): the
 //!   slots the title wrote since the last check are read (write-watch over the heap's
 //!   pages; a heap the system does not watch is read whole), decoded, and the direct ones
@@ -33,7 +34,7 @@ use std::time::{Duration, Instant};
 
 use vcs_desc::d3d12::{D3d12Host as DescHost, ViewMaker};
 use vcs_desc::{DescHeap, HeapId, Layout, TitleHeap};
-use vcs_gpu_back::card::{CardResolve, CardShared, Textures};
+use vcs_gpu_back::card::{CardResolve, CardShared, Images, Textures};
 use vcs_gpu_back::d3d12::D3d12Host;
 use vcs_gpu_back::{MemBridge, MemUse, ResKind};
 use vcs_gpu_front::{Objects, Skip};
@@ -165,6 +166,8 @@ pub struct DescRun {
     direct: RwLock<Option<(u64, u32)>>,
     layout: Layout,
     visible: ID3D12DescriptorHeap,
+    /// The back end's host: its fills of the read-only textures' copies, for the line.
+    host: Arc<D3d12Host>,
 }
 
 // SAFETY: D3D12 objects are free-threaded.
@@ -186,12 +189,15 @@ impl DescRun {
         host: Arc<D3d12Host>,
         guard_unwatched: bool,
     ) -> Result<Arc<Self>, String> {
+        let kept = Arc::clone(&host);
         let textures: Arc<Textures> = Arc::new(move |address: u64| {
             let (id, info) = vcs_device::layer().registry.resource_at(address)?;
             if info.kind != ResKind::Texture {
                 return None;
             }
-            let r = host.resource(id)?;
+            // A texture the card only reads gets its copy now, filled before the next
+            // submission (`vcs_gpu_back::d3d12::fill`).
+            let r = host.read_only_copy(id)?;
             // SAFETY: a resource of ours.
             let format = unsafe { r.GetDesc() }.Format.0 as u32;
             Some((
@@ -203,7 +209,17 @@ impl DescRun {
                 },
             ))
         });
-        let resolve = CardResolve { card, textures: Some(textures) };
+        // An image view the title made from memory, with no texture resource: a host
+        // texture of the view's own description, filled as the read-only ones are.
+        let made = Arc::clone(&kept);
+        let images: Arc<Images> = Arc::new(move |view: &vcs_desc::ImageView| {
+            let desc = vcs_gpu_back::d3d12::fill::desc_of_view(view)?;
+            let (_, r) = made.view_texture(desc)?;
+            // SAFETY: a resource of ours.
+            let format = unsafe { r.GetDesc() }.Format.0 as u32;
+            Some((r, vcs_desc::views::HostResource { address: view.address, bytes: 0, texture: Some(format) }))
+        });
+        let resolve = CardResolve { card, textures: Some(textures), images: Some(images) };
         let mut dhost =
             DescHost::new(device, layout.views(), STAGING, ViewMaker { resolve }).map_err(|e| format!("the host's view heaps: {e}"))?;
         let heap = DescHeap::new(layout, &mut dhost);
@@ -227,6 +243,7 @@ impl DescRun {
             direct: RwLock::new(None),
             layout,
             visible,
+            host: kept,
         }))
     }
 
@@ -303,12 +320,54 @@ impl DescRun {
         lock(&self.inner).heap.retire(vcs_desc::Fence(seq));
     }
 
+    /// The direct heap's slot at title address `at` is written through by a shader: it is
+    /// made a read-write view from the next check on, and the texture it names, if the
+    /// host fills a copy of it from title memory, is written on the card from now on (no
+    /// longer filled again from title memory, which does not see the writes).
+    pub fn writable(&self, at: u64) {
+        let Some((base, slots)) = *self.direct.read().unwrap_or_else(PoisonError::into_inner) else { return };
+        let Some(i) = at.checked_sub(base).map(|b| b / vcs_desc::heap::VIEW_SLOT_BYTES) else { return };
+        if i >= u64::from(slots) {
+            return;
+        }
+        let mut inner = lock(&self.inner);
+        if !inner.heap.writable(i as u32) {
+            return;
+        }
+        let words = inner.direct.and_then(|b| inner.heaps.get(&b)).and_then(|&(id, _)| inner.heap.slot_words(id, i as u32));
+        drop(inner);
+        match words.map(vcs_desc::decode_view) {
+            Some(Ok(vcs_desc::View::Image(v))) => {
+                if let Some((r, _)) = vcs_device::layer().registry.resource_at(v.address) {
+                    self.host.written_on_card(r);
+                    tracing::info!(slot = i, resource = r.0, width = v.width, height = v.height, format = v.format, "desc: a slot a shader writes through: a read-write view of its texture's copy, which the card writes from now on");
+                }
+            }
+            Some(Ok(vcs_desc::View::Buffer(b))) => {
+                // Said for the first 64: what a program writes as bytes (its title memory
+                // lands after the work, as unnamed writes).
+                static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if SAID.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+                    let holder = vcs_device::layer().registry.resource_at(b.address).map(|(r, info)| (r.0, format!("{:?}", info.kind)));
+                    tracing::info!(slot = i, address = format_args!("{:#x}", b.address), bytes = b.bytes(), ?holder, "desc: a buffer slot a shader writes through: a raw read-write view");
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The debug layer's new kinds of error since the last call (with their text) and the
+    /// count of each kind ([`D3d12Host::debug_report`]).
+    pub fn debug_report(&self) -> (Vec<String>, Vec<(i32, u64)>) {
+        self.host.debug_report()
+    }
+
     /// For the 5-second line.
     pub fn line(&self) -> String {
         let inner = lock(&self.inner);
         let c = inner.heap.counters();
         format!(
-            "heaps {}, checks {}, busy {} ms, slots read {}, changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}, refused {:?}",
+            "heaps {}, checks {}, busy {} ms, slots read {}, changed {}, invalid {}, direct views {}, nulls {}, no view {}, beyond direct {}, refused {:?}, not made {:?}; read-only textures {:?}, not filled {:?}",
             inner.heaps.len(),
             c.checks,
             inner.busy.as_millis(),
@@ -319,7 +378,10 @@ impl DescRun {
             c.direct_nulls,
             c.no_view,
             c.beyond_direct,
-            vcs_desc::d3d12::refusals()
+            vcs_desc::d3d12::refusals(),
+            vcs_desc::d3d12::unmade(),
+            self.host.fill_counters(),
+            self.host.fill_reasons()
         )
     }
 }

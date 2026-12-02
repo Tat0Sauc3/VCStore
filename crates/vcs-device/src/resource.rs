@@ -286,6 +286,7 @@ fn heap_alignment(desc: &HeapDesc) -> Option<u32> {
 /// are aligned from its start; the allocator's attributes hold at most 512 KiB, larger
 /// blocks come in 2 MiB pages).
 pub extern "system" fn create_heap(_: This, desc: *const HeapDesc, iid: *const Iid, out: *mut This) -> HRESULT {
+    let _timed = crate::timing::Timed::new("device CreateHeap");
     // SAFETY: the title passes a description (null is tolerated).
     let Some(&desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
@@ -488,6 +489,8 @@ impl From<&ResourceDesc> for TitleResourceDesc {
             format: d.format,
             sample_count: d.sample_count,
             flags: d.flags,
+            layout: d.layout,
+            address: 0,
         }
     }
 }
@@ -507,6 +510,7 @@ fn make_castable(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    let _timed = crate::timing::Timed::new("device Create*Resource");
     let size = size_of_resource(desc);
     let buffer = desc.dimension == BUFFER;
     let kind = if buffer { ResKind::Buffer } else { ResKind::Texture };
@@ -528,7 +532,7 @@ fn make_castable(
         vcs_hle::seam::mem::hinted(at, len, UseHint::IndirectArgs);
     }
     if let Some(h) = host()
-        && let Err(e) = h.created(id, &desc.into())
+        && let Err(e) = h.created(id, &TitleResourceDesc { address, ..desc.into() })
     {
         tracing::warn!(%e, ?desc, id = id.0, "the host made no copy of a title resource: work naming it is not recorded");
     }

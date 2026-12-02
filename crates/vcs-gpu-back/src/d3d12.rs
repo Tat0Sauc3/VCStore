@@ -193,6 +193,10 @@ struct Upload {
 /// Bytes of the upload ring. Probe #2 read 12.5 MB of constants a frame, 5 % of it
 /// rewritten; 64 MiB holds several frames of that.
 pub const UPLOAD_RING: u64 = 64 << 20;
+/// Most bytes one copy from the ring takes (a quarter of the ring at most): a staged
+/// range longer than that, as a render target is, goes in several copies, so a staging
+/// of any size streams through the ring.
+pub const UPLOAD_PIECE: u64 = 16 << 20;
 
 /// Where each queue stood: (its fence, the value it last signalled).
 type Marks = Vec<(HostFenceId, u64)>;
@@ -206,13 +210,31 @@ pub struct D3d12Host {
     pools: [Mutex<Vec<Retired>>; 3],
     resources: RwLock<HashMap<ResourceId, (ID3D12Resource, ResKind)>>,
     view_heap: RwLock<Option<ID3D12DescriptorHeap>>,
+    /// The presenter's output, the texture compositions render into ([`SwapChain`]).
+    output: RwLock<Option<ID3D12Resource>>,
     card: RwLock<Option<Box<dyn CardSpace>>>,
     upload: Mutex<Option<Upload>>,
+    /// Bytes of the upload ring, when it is made.
+    upload_bytes: u64,
     /// Host copies of title resources the title released, kept until every queue has
     /// passed the work executed before the release (work recorded on them may still run).
     released: Mutex<Vec<(ID3D12Resource, Marks)>>,
     timers: timing::Timers,
+    /// The textures the card only reads, and the filling of their copies.
+    read_only: fill::ReadOnly,
+    /// Host textures for image views made from memory, by description.
+    view_textures: Mutex<HashMap<ViewTextureKey, ResourceId>>,
+    /// Debug-layer message kinds reported so far ([`Self::debug_report`]).
+    debug_seen: Mutex<std::collections::HashSet<i32>>,
 }
+
+/// An image view's texture: address, dimension, width, height, layers, mips, format,
+/// layout.
+type ViewTextureKey = (u64, u32, u64, u32, u16, u16, u32, u32);
+
+/// The first number of the host's own textures for image views made from memory (above
+/// the title's resources' numbers).
+pub const VIEW_TEXTURES: u32 = 0xC000_0000;
 
 // SAFETY: D3D12 devices, queues, fences and resources are free-threaded; the lists
 // kept in the pools are only touched under their mutex; the upload ring's mapped
@@ -257,11 +279,24 @@ impl D3d12Host {
             ],
             resources: RwLock::new(HashMap::new()),
             view_heap: RwLock::new(None),
+            output: RwLock::new(None),
             card: RwLock::new(None),
             upload: Mutex::new(None),
+            upload_bytes: UPLOAD_RING,
             released: Mutex::new(Vec::new()),
             timers: timing::Timers::default(),
+            read_only: fill::ReadOnly::default(),
+            view_textures: Mutex::new(HashMap::new()),
+            debug_seen: Mutex::new(std::collections::HashSet::new()),
         })
+    }
+
+    /// The host with an upload ring of `bytes` instead of [`UPLOAD_RING`] (tests: a
+    /// staging larger than the ring).
+    #[must_use]
+    pub const fn with_upload_ring(mut self, bytes: u64) -> Self {
+        self.upload_bytes = bytes;
+        self
     }
 
     #[must_use]
@@ -303,6 +338,85 @@ impl D3d12Host {
     #[must_use]
     pub fn view_heap(&self) -> Option<ID3D12DescriptorHeap> {
         read(&self.view_heap).clone()
+    }
+
+    /// The texture compositions render into (the swap chain's output, left in the
+    /// render-target state between calls), set by the chain when it is made.
+    pub fn set_output(&self, output: Option<ID3D12Resource>) {
+        *write(&self.output) = output;
+    }
+
+    /// The texture compositions render into, if a presenter set one.
+    #[must_use]
+    pub fn output(&self) -> Option<ID3D12Resource> {
+        read(&self.output).clone()
+    }
+
+    /// The host copy of title texture `id` for a view: the one made at its creation (a
+    /// texture the card writes), or, for a texture the card only reads, one made now and
+    /// filled from title memory before the next submission ([`fill`]).
+    pub fn read_only_copy(&self, id: ResourceId) -> Option<ID3D12Resource> {
+        if let Some(r) = self.resource(id) {
+            return Some(r);
+        }
+        let desc = self.read_only.to_make(id)?;
+        // Made writable where the format allows (a shader may write it through a view the
+        // title made for that: `written_on_card`), else as the title made it.
+        let made = if typed_uav(&self.device, crate::resources::host_format(desc.format)) {
+            let writable = crate::resources::TitleResourceDesc { flags: desc.flags | 0x4, ..desc };
+            title_texture(&self.device, &writable).or_else(|_| title_texture(&self.device, &desc))
+        } else {
+            title_texture(&self.device, &desc)
+        };
+        match made {
+            Ok(r) => {
+                self.register(id, &r, ResKind::Texture);
+                self.read_only.made(id);
+                Some(r)
+            }
+            Err(e) => {
+                tracing::warn!(%e, id = id.0, "no host copy of a texture the card only reads");
+                self.read_only.forget(id);
+                None
+            }
+        }
+    }
+
+    /// A host texture for an image view the title made from memory, with no resource:
+    /// one per description (address, size, format, layout), made on first ask and filled
+    /// as the read-only textures' copies are, under a number of the host's own.
+    pub fn view_texture(&self, desc: crate::resources::TitleResourceDesc) -> Option<(ResourceId, ID3D12Resource)> {
+        let key = (desc.address, desc.dimension, desc.width, desc.height, desc.depth_or_array_size, desc.mip_levels, desc.format, desc.layout);
+        let id = {
+            let mut v = lock(&self.view_textures);
+            let n = v.len() as u32;
+            *v.entry(key).or_insert_with(|| {
+                let id = ResourceId(VIEW_TEXTURES + n);
+                self.read_only.told(id, desc);
+                id
+            })
+        };
+        Some((id, self.read_only_copy(id)?))
+    }
+
+    /// Title texture `id` is written on the card through a view (a shader writes it): its
+    /// copy, if it is one the host fills from title memory, is not filled again (title
+    /// memory does not see the card's writes).
+    pub fn written_on_card(&self, id: ResourceId) {
+        self.read_only.written_on_card(id);
+    }
+
+    /// What the fills of the read-only textures' copies did.
+    #[must_use]
+    pub fn fill_counters(&self) -> fill::FillCounters {
+        self.read_only.counters()
+    }
+
+    /// The read-only textures' copies not filled, by reason: how many, and the first's
+    /// description.
+    #[must_use]
+    pub fn fill_reasons(&self) -> Vec<(&'static str, u64, String)> {
+        self.read_only.reasons()
     }
 
     /// `mem`'s card side, for uploads.
@@ -350,7 +464,7 @@ impl D3d12Host {
     fn upload_ring(&self) -> Result<std::sync::MutexGuard<'_, Option<Upload>>, HostError> {
         let mut u = lock(&self.upload);
         if u.is_none() {
-            let buffer = buffer(&self.device, UPLOAD_RING, D3D12_HEAP_TYPE_UPLOAD)?;
+            let buffer = buffer(&self.device, self.upload_bytes, D3D12_HEAP_TYPE_UPLOAD)?;
             let mut mapped = std::ptr::null_mut();
             let none = D3D12_RANGE { Begin: 0, End: 0 };
             // SAFETY: an upload buffer of ours, mapped once for its life.
@@ -359,7 +473,7 @@ impl D3d12Host {
             *u = Some(Upload {
                 buffer,
                 mapped: mapped.cast(),
-                ring: Ring::new(UPLOAD_RING),
+                ring: Ring::new(self.upload_bytes),
             });
         }
         Ok(u)
@@ -527,6 +641,47 @@ impl D3d12Host {
             unsafe { list7.Barrier(&groups) };
         }
         drop(held);
+    }
+
+    /// The debug layer's error and corruption messages since the last call, taken off its
+    /// queue (which is cleared): each kind of message not seen before in the run with its
+    /// text, and how many of each kind came. Empty without the debug layer.
+    pub fn debug_report(&self) -> (Vec<String>, Vec<(i32, u64)>) {
+        let Ok(queue) = self.device.cast::<ID3D12InfoQueue>() else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut seen = lock(&self.debug_seen);
+        let mut new = Vec::new();
+        let mut counts: Vec<(i32, u64)> = Vec::new();
+        // SAFETY: the message queue of our device; each message is read into a buffer of
+        // the size the first call gives; cleared once read.
+        unsafe {
+            for i in 0..queue.GetNumStoredMessages() {
+                let mut len = 0usize;
+                if queue.GetMessage(i, None, &raw mut len).is_err() || len == 0 {
+                    continue;
+                }
+                let mut buf = vec![0u64; len.div_ceil(8)];
+                let msg = buf.as_mut_ptr().cast::<D3D12_MESSAGE>();
+                if queue.GetMessage(i, Some(msg), &raw mut len).is_err() {
+                    continue;
+                }
+                let m = &*msg;
+                if m.Severity != D3D12_MESSAGE_SEVERITY_ERROR && m.Severity != D3D12_MESSAGE_SEVERITY_CORRUPTION {
+                    continue;
+                }
+                let id = m.ID.0;
+                match counts.iter_mut().find(|c| c.0 == id) {
+                    Some(c) => c.1 += 1,
+                    None => counts.push((id, 1)),
+                }
+                if seen.insert(id) {
+                    new.push(format!("{id}: {}", windows::core::PCSTR(m.pDescription).to_string().unwrap_or_default()));
+                }
+            }
+            queue.ClearStoredMessages();
+        }
+        (new, counts)
     }
 
     /// The device's debug messages of error severity, if its debug layer is on.
@@ -796,16 +951,19 @@ impl Host for D3d12Host {
         }
     }
 
-    fn upload(&self, rec: &mut D3d12Rec, staging: &Arc<Staging>) -> Result<(), HostError> {
+    fn upload(&self, rec: &mut D3d12Rec, staging: &Arc<Staging>, from: u64) -> Result<Option<u64>, HostError> {
         let card = read(&self.card);
         let card = card.as_ref().ok_or(HostError::Unsupported(
             "uploads before mem's card space is installed",
         ))?;
         let mut guard = self.upload_ring()?;
+        let piece_max = guard.as_ref().map_or(UPLOAD_PIECE, |u| u.ring.size() / 4).min(UPLOAD_PIECE);
         if let Some(up) = guard.as_mut() {
             up.ring.free(|f| self.completed(f));
         }
-        for (to, bytes) in staging.slices().flat_map(|(to, bytes)| pieces(&**card, to, bytes)) {
+        for (at, to, bytes) in staged_from(staging, from)
+            .flat_map(|(at, to, bytes)| pieces(&**card, to, bytes, piece_max).map(move |(p, b)| (at + (p.span.start - to.span.start), p, b)))
+        {
             let (dst, offset) = card.locate(to).ok_or(HostError::Unsupported(
                 "a staged range the card space does not hold",
             ))?;
@@ -815,20 +973,26 @@ impl Host for D3d12Host {
                     Ok(r) => break r,
                     Err(RingFull::WaitFor(f, v)) => {
                         // The oldest copies are still being read: wait for them (a stall
-                        // of the submitting thread; the ring is sized so it is rare).
+                        // of the submitting thread).
                         let fence = self.fence(f).ok_or(HostError::Unsupported("fence"))?;
                         wait_fence(&fence, v, Duration::from_secs(5))?;
                         up.ring.free(|f| self.completed(f));
                     }
-                    Err(RingFull::Untagged | RingFull::TooLarge) => {
+                    // The ring is full of this list's own copies: the caller runs them
+                    // and goes on from here in a new list.
+                    Err(RingFull::Untagged) if !rec.regions.is_empty() => return Ok(Some(at)),
+                    Err(RingFull::Untagged) => {
                         return Err(HostError::Unsupported(
-                            "a staging larger than the upload ring",
+                            "the upload ring is held by copies of a list not run",
                         ));
+                    }
+                    Err(RingFull::TooLarge) => {
+                        return Err(HostError::Unsupported("a staged piece larger than the upload ring"));
                     }
                 }
             };
             // SAFETY: the region is ours until its fence passes; the mapping is the
-            // ring's buffer, `UPLOAD_RING` bytes long.
+            // ring's buffer, as long as the ring.
             unsafe {
                 std::ptr::copy_nonoverlapping(
                     bytes.as_ptr(),
@@ -845,7 +1009,11 @@ impl Host for D3d12Host {
             }
             rec.regions.push(region.id);
         }
-        Ok(())
+        Ok(None)
+    }
+
+    fn before_segment(&self, queue: HostQueueId) {
+        self.read_only.fill(self, queue);
     }
 
     fn card_map(&self, queue: HostQueueId) {
@@ -1010,11 +1178,30 @@ impl Host for D3d12Host {
     }
 }
 
-/// A staged slice cut where the card space's buffer stops being contiguous.
+/// A staging's slices from byte `from` (counted in title bytes over its slices, in
+/// order): each with the position of its first byte.
+fn staged_from(staging: &Staging, from: u64) -> impl Iterator<Item = (u64, PhysSpan, &[u8])> + '_ {
+    let mut pos = 0u64;
+    staging.slices().filter_map(move |(to, bytes)| {
+        let start = pos;
+        pos += to.span.len();
+        if pos <= from {
+            return None;
+        }
+        let skip = from.saturating_sub(start);
+        let to = PhysSpan::new(to.backing, vcs_mem::Span::new(to.span.start + skip, to.span.end));
+        let bytes = bytes.get(skip as usize..).unwrap_or_default();
+        Some((start + skip, to, bytes))
+    })
+}
+
+/// A staged slice cut where the card space's buffer stops being contiguous, and into
+/// copies of at most `most` bytes.
 fn pieces<'a>(
     card: &'a dyn CardSpace,
     to: PhysSpan,
     bytes: &'a [u8],
+    most: u64,
 ) -> impl Iterator<Item = (PhysSpan, &'a [u8])> + 'a {
     let mut done = 0u64;
     std::iter::from_fn(move || {
@@ -1024,7 +1211,7 @@ fn pieces<'a>(
         }
         let start = to.span.start + done;
         let rest = PhysSpan::new(to.backing, vcs_mem::Span::new(start, to.span.end));
-        let n = card.contiguous(rest).clamp(1, len - done);
+        let n = card.contiguous(rest).clamp(1, len - done).min(most.max(1));
         let piece = PhysSpan::new(to.backing, vcs_mem::Span::new(start, start + n));
         // A staging of a side that keeps versions carries no bytes.
         let b = bytes.get(done as usize..(done + n) as usize).unwrap_or_default();
@@ -1189,6 +1376,8 @@ impl SwapChain {
                 format,
                 D3D12_RESOURCE_STATE_RENDER_TARGET,
             )?;
+            // Compositions render into it from now on.
+            host.set_output(Some(output.clone()));
             Ok(Self {
                 chain,
                 output,
@@ -1212,6 +1401,9 @@ impl SwapChain {
     /// present. Releasing a chain whose presents are still queued ends the process on
     /// the 4090 and on WARP alike, so a chain is closed this way, not dropped.
     pub fn close(self, host: &D3d12Host, queue: HostQueueId) -> Result<(), HostError> {
+        if host.output().is_some_and(|o| o == self.output) {
+            host.set_output(None);
+        }
         let idle = host.create_fence(0)?;
         host.signal(queue, idle, 1)?;
         if !host.wait_cpu(&[(idle, 1)], Duration::from_secs(10))? {
@@ -1451,6 +1643,9 @@ impl crate::resources::TitleResources for D3d12Host {
         desc: &crate::resources::TitleResourceDesc,
     ) -> Result<(), HostError> {
         if !desc.host_made() {
+            if (2..=4).contains(&desc.dimension) {
+                self.read_only.told(id, *desc);
+            }
             return Ok(());
         }
         let r = title_texture(&self.device, desc)?;
@@ -1459,6 +1654,7 @@ impl crate::resources::TitleResources for D3d12Host {
     }
 
     fn released(&self, id: ResourceId) {
+        self.read_only.forget(id);
         let Some((r, _)) = write(&self.resources).remove(&id) else {
             return;
         };
@@ -1470,6 +1666,14 @@ impl crate::resources::TitleResources for D3d12Host {
         kept.retain(|(_, marks)| marks.iter().any(|&(f, v)| self.completed(f) < v));
         kept.push((r, marks));
     }
+}
+
+/// Whether the card writes `format` through typed read-write views.
+fn typed_uav(device: &ID3D12Device, format: u32) -> bool {
+    let mut f = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: DXGI_FORMAT(format as i32), ..Default::default() };
+    // SAFETY: a feature structure of its size.
+    let ok = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut f).cast(), size_of_val(&f) as u32) }.is_ok();
+    ok && f.Support1.0 & D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0 != 0
 }
 
 /// A render-target texture, made in `state`. A texture the graph tracks on an enhanced
@@ -1725,6 +1929,7 @@ pub fn create_device(warp: bool, debug: bool) -> Result<ID3D12Device, HostError>
     Ok(device)
 }
 
+pub mod fill;
 #[cfg(test)]
 mod tests;
 mod timing;

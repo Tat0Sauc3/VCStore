@@ -41,6 +41,12 @@ pub trait Resolve {
     fn generation(&self, _view: &View) -> u32 {
         0
     }
+    /// A host texture for an image view whose address no texture resource holds (the
+    /// title made the view from memory and a layout of its own, with no resource): one
+    /// made from the view's own description. Default: none.
+    fn image(&self, _view: &crate::decode::ImageView) -> Option<(ID3D12Resource, HostResource)> {
+        None
+    }
 }
 
 /// [`D3d12Maker`] from the card's words: host views and samplers that read what the
@@ -67,11 +73,19 @@ impl<R: Resolve> D3d12Maker for ViewMaker<R> {
             View::Buffer(b) => b.address,
             View::Image(i) => i.address,
         };
-        let (resource, info) = self
-            .resolve
-            .resolve(address)
-            .ok_or(MakeError("no host resource holds the address"))?;
-        let h = host_view(view, usage, &info)?;
+        let mut found = self.resolve.resolve(address);
+        // An image whose address lies in title memory but in no texture: a texture of the
+        // view's own description.
+        if let View::Image(i) = view
+            && found.as_ref().is_none_or(|(_, info)| info.texture.is_none())
+            && let Some(t) = self.resolve.image(i)
+        {
+            found = Some(t);
+        }
+        let made = found
+            .ok_or(MakeError("no host resource holds the address"))
+            .and_then(|(resource, info)| Ok((resource, host_view(view, usage, &info)?)));
+        let (resource, h) = made.inspect_err(|e| note_unmade(e.0, address))?;
         checked_view(device, &resource, &h, at)
     }
 
@@ -342,6 +356,25 @@ fn supports(device: &ID3D12Device, format: u32) -> u32 {
         let ok = unsafe { device.CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT, (&raw mut f).cast(), size_of_val(&f) as u32) }.is_ok();
         if ok { f.Support1.0 as u32 } else { 0 }
     })
+}
+
+/// Views not made before D3D12 is asked (no host resource holds the address; the view
+/// does not fit the host resource, as an image view of the window buffer), by reason.
+static UNMADE: Mutex<Vec<(&'static str, u64, u64)>> = Mutex::new(Vec::new());
+
+fn note_unmade(why: &'static str, address: u64) {
+    let mut unmade = UNMADE.lock().unwrap_or_else(PoisonError::into_inner);
+    match unmade.iter_mut().find(|e| e.0 == why) {
+        Some(e) => e.1 += 1,
+        None => unmade.push((why, 1, address)),
+    }
+}
+
+/// Views not made so far because they do not fit a host resource, by reason (an image
+/// view of a texture the host keeps no copy of reads its address in the window buffer:
+/// "an image view of a buffer"), with the address of the first.
+pub fn unmade() -> Vec<(&'static str, u64, String)> {
+    UNMADE.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|e| (e.0, e.1, format!("{:#x}", e.2))).collect()
 }
 
 /// The views refused, by reason: how many, and the first, as asked; whether it was told

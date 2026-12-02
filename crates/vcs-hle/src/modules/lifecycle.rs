@@ -772,6 +772,30 @@ fn caption_asked(asked: *const u16) -> bool {
     true
 }
 
+const fn is_focus_message(message: u32) -> bool {
+    matches!(message, wm::WM_ACTIVATE | wm::WM_ACTIVATEAPP | wm::WM_KILLFOCUS | wm::WM_SETFOCUS)
+}
+
+const fn focus_message_name(message: u32) -> &'static str {
+    match message {
+        wm::WM_ACTIVATE => "WM_ACTIVATE",
+        wm::WM_ACTIVATEAPP => "WM_ACTIVATEAPP",
+        wm::WM_KILLFOCUS => "WM_KILLFOCUS",
+        wm::WM_SETFOCUS => "WM_SETFOCUS",
+        _ => "other",
+    }
+}
+
+/// Whether `message` tells the window it lost input focus.
+const fn is_focus_loss(message: u32, wparam: WPARAM) -> bool {
+    match message {
+        wm::WM_ACTIVATEAPP => wparam == 0,
+        wm::WM_ACTIVATE => wparam & 0xffff == wm::WA_INACTIVE as usize,
+        wm::WM_KILLFOCUS => true,
+        _ => false,
+    }
+}
+
 fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
     if hwnd.is_null() {
         return;
@@ -803,6 +827,12 @@ fn hook(hwnd: HWND, orig_w: i32, orig_h: i32) {
         }
     }
     super::gameinput::register_raw_mouse(hwnd);
+    // The thread that makes the title's top-level window runs its main loop: sampled with
+    // `VCSTORE_SAMPLE=1`.
+    // SAFETY: a plain query on the window just made.
+    if unsafe { wm::GetParent(hwnd) }.is_null() {
+        crate::sample::main_thread_is_this_one();
+    }
     // SAFETY: a plain query on the window just made.
     note_created(&TITLE_WINDOW, hwnd as isize, unsafe { wm::GetParent(hwnd) }.is_null());
 }
@@ -1125,6 +1155,14 @@ extern "system" fn window_proc(
         pos.y = OFFSCREEN;
         pos.flags = (pos.flags & !wm::SWP_NOMOVE) | wm::SWP_NOACTIVATE;
     }
+    // Focus as the title sees it (the first 32 messages): a title pauses what it plays
+    // when it loses focus.
+    if is_focus_message(message) {
+        static SAID: AtomicUsize = AtomicUsize::new(0);
+        if SAID.fetch_add(1, Ordering::Relaxed) < 32 {
+            tracing::info!(message = focus_message_name(message), wparam, lost = is_focus_loss(message, wparam), "the title's window: a focus message");
+        }
+    }
     // CONTROLS GAMEPAD (or AUTO without MOUSE AND KEYBOARD): the title gets no key, character
     // or mouse message either. It took those as "a keyboard is in use" and showed its key
     // prompts, although it was given no keyboard device (`gameinput::pads_only`).
@@ -1335,6 +1373,19 @@ mod tests {
             EXITING_CALLS.load(Ordering::SeqCst) > before,
             "closing the window must log what at_exit gathered (unanswered calls, counters)"
         );
+    }
+
+    #[test]
+    fn focus_losses_are_told_apart_from_gains() {
+        assert!(is_focus_loss(wm::WM_ACTIVATEAPP, 0));
+        assert!(!is_focus_loss(wm::WM_ACTIVATEAPP, 1));
+        assert!(is_focus_loss(wm::WM_ACTIVATE, wm::WA_INACTIVE as usize));
+        assert!(is_focus_loss(wm::WM_ACTIVATE, (1 << 16) | wm::WA_INACTIVE as usize), "minimised flag in the high word");
+        assert!(!is_focus_loss(wm::WM_ACTIVATE, wm::WA_ACTIVE as usize));
+        assert!(!is_focus_loss(wm::WM_ACTIVATE, wm::WA_CLICKACTIVE as usize));
+        assert!(is_focus_loss(wm::WM_KILLFOCUS, 0));
+        assert!(!is_focus_loss(wm::WM_SETFOCUS, 0));
+        assert!(is_focus_message(wm::WM_SETFOCUS) && !is_focus_message(wm::WM_SIZE));
     }
 
     #[test]

@@ -253,9 +253,23 @@ pub struct DescHeap {
     moved: BTreeSet<u32>,
     frame: u64,
     counters: Counters,
+    /// Direct slots a shader writes through: made as read-write views
+    /// ([`DescHeap::writable`]).
+    writable: BTreeSet<u32>,
 }
 
 impl DescHeap {
+    /// Direct slot `i` is written through by a shader (its translation says so): from the
+    /// next check on it is made as a read-write view (raw for a buffer), and stays so.
+    /// Whether it was not already.
+    pub fn writable(&mut self, i: u32) -> bool {
+        if i >= self.layout.direct() || !self.writable.insert(i) {
+            return false;
+        }
+        self.moved.insert(i);
+        true
+    }
+
     /// A heap laid out as `layout` over `host`, whose staging slots the content cache
     /// takes. Writes the null slot.
     ///
@@ -284,6 +298,7 @@ impl DescHeap {
             moved: BTreeSet::new(),
             frame: 0,
             counters: Counters::default(),
+            writable: BTreeSet::new(),
         }
     }
 
@@ -303,6 +318,12 @@ impl DescHeap {
     #[must_use]
     pub fn cache_counters(&self) -> CacheCounters {
         self.cache.counters()
+    }
+
+    /// The words of slot `index` of heap `heap` as the last check read them.
+    #[must_use]
+    pub fn slot_words(&self, heap: HeapId, index: u32) -> Option<[u32; 8]> {
+        self.heaps.get(heap.0 as usize)?.as_ref()?.shadow.get(index as usize).copied()
     }
 
     /// Slots the ring holds now.
@@ -585,7 +606,16 @@ impl DescHeap {
             },
         );
         let generation = host.generation(&view);
-        let key = ViewKey::of(&view, generation, Usage::Srv).expect("not null");
+        let usage = match (self.writable.contains(&i), &view) {
+            (true, View::Buffer(_)) => Usage::UavRaw,
+            (true, _) => Usage::Uav,
+            // Translated shaders read a buffer they take from the heap as raw bytes (a
+            // constant buffer too: `vcs_shader::emit::constants_raw`), and a raw read
+            // through a typed or structured view reads nothing on the host.
+            (false, View::Buffer(_)) => Usage::SrvRaw,
+            (false, _) => Usage::Srv,
+        };
+        let key = ViewKey::of(&view, generation, usage).expect("not null");
         if let Ok(staged) = self.cache.get(&key, &view, host) {
             host.copy(i, staged);
             self.counters.direct_views += 1;

@@ -143,6 +143,7 @@ fn watch() {
 }
 
 extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut std::ffi::c_void) -> HRESULT {
+    let _timed = crate::timing::Timed::new("fence SetEventOnCompletion");
     let at = fence(this).value_at;
     if value_at(at) >= value {
         if !event.is_null() {

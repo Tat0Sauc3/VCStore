@@ -228,9 +228,44 @@ fn reads_writes_and_unnamed_writes_reach_mem() {
     let writes = all(|m| &m.writes);
     let unnamed = all(|m| &m.unnamed);
     assert!(reads.contains(&span(0x10_0000, 0x1_0000)), "the target read through the table");
-    assert!(writes.contains(&span(0x10_0000, 0x1_0000)), "the target drawn and cleared");
+    assert!(
+        !writes.contains(&span(0x10_0000, 0x1_0000)),
+        "the texture target is drawn and cleared in its host copy, not in title memory"
+    );
     assert!(writes.contains(&span(0x30_0000, 0x100)), "the copy's destination");
     assert_eq!(unnamed, vec![span(0x20_0000, 0x1000)], "the root read-write view, unnamed");
+}
+
+/// The buffers a work's descriptor tables show are read: they reach `mem` with its
+/// submission, as the bytes its words name do.
+#[test]
+fn what_descriptor_tables_show_reaches_mem_as_reads() {
+    let commands = FakeCommands {
+        table_reads: Some(|w| if w.bind.is_some() { vec![Span::new(0x7000_0000, 0x7000_0100)] } else { Vec::new() }),
+        ..FakeCommands::default()
+    };
+    let mut w = world(BarrierModel::Enhanced, commands);
+    run(&mut w, 1);
+    let submitted = w.bridge.submitted.lock().unwrap();
+    assert!(
+        submitted.iter().any(|s| s.1.reads.contains(&Span::new(0x7000_0000, 0x7000_0100))),
+        "the table's buffer is read"
+    );
+}
+
+/// What a work's programs write through its descriptor tables reaches `mem` as unnamed
+/// writes (landed in full), read too (its bytes around the writes keep the title's).
+#[test]
+fn what_programs_write_through_tables_reaches_mem_as_unnamed_writes() {
+    let commands = FakeCommands {
+        table_writes: Some(|w| if w.bind.is_some() { vec![Span::new(0x7100_0000, 0x7100_0200)] } else { Vec::new() }),
+        ..FakeCommands::default()
+    };
+    let mut w = world(BarrierModel::Enhanced, commands);
+    run(&mut w, 1);
+    let submitted = w.bridge.submitted.lock().unwrap();
+    let s = Span::new(0x7100_0000, 0x7100_0200);
+    assert!(submitted.iter().any(|x| x.1.unnamed.contains(&s) && x.1.reads.contains(&s)));
 }
 
 #[test]

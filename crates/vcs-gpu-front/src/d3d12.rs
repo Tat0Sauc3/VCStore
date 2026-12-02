@@ -80,6 +80,21 @@ pub trait HostObjects: Send + Sync + 'static {
     fn table_offset(&self, _handle: u64) -> Result<u32, Skip> {
         Err(Skip::Missing("the title's view heap on the host"))
     }
+    /// The descriptor at title address `at` (a slot of the title's view heap) is written
+    /// through by a shader: its host view must take writes. Default: nothing.
+    fn writable(&self, _at: u64) {}
+    /// The title memory of the buffer view at title address `at` (a slot of the title's
+    /// view heap), as the heap holds it now; `None` for an image, a null or an invalid
+    /// slot. Default: none.
+    fn buffer_at(&self, _at: u64) -> Option<vcs_mem::Span> {
+        None
+    }
+    /// The title memory the buffer views of the descriptor tables in `args` show, as the
+    /// title's heap holds them now: what a work reads there must be on the card. Default:
+    /// none.
+    fn table_spans(&self, _args: &[(u32, RootValue)]) -> Vec<vcs_mem::Span> {
+        Vec::new()
+    }
 }
 
 /// The reason a work is skipped when title memory is not on the card.
@@ -290,6 +305,7 @@ pub struct D3d12Commands<O> {
     views: Mutex<Option<Views>>,
     kernels: OnceLock<Option<Kernels>>,
     heaps: OnceLock<Option<OwnHeaps>>,
+    composition: compose::Composition,
 }
 
 impl<O: HostObjects> D3d12Commands<O> {
@@ -299,6 +315,7 @@ impl<O: HostObjects> D3d12Commands<O> {
             views: Mutex::new(None),
             kernels: OnceLock::new(),
             heaps: OnceLock::new(),
+            composition: compose::Composition::new(),
         }
     }
 
@@ -494,6 +511,14 @@ impl<O: HostObjects> D3d12Commands<O> {
                 .map(|v| Ok((v, self.root_view(args, v)?)))
                 .collect::<Result<Vec<_>, Skip>>()?;
             stages.push((stage.user, values, views));
+        }
+        // Table entries the stages write through: their slots take writes.
+        for stage in &b.stages {
+            for &(slot, entry) in &stage.table_uavs {
+                if let Some(RootValue::Table(handle)) = args.get(&slot) {
+                    o.writable(handle + u64::from(entry) * 32);
+                }
+            }
         }
         for (user, values, views) in stages {
             if let Some((param, dwords)) = user {
@@ -755,8 +780,48 @@ fn depth_view(host: &D3d12Host, heap: &mut ViewHeap, view: &DepthView) -> Result
 }
 
 impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
-    #[allow(clippy::too_many_lines)]
+    fn table_writes(&self, work: &Work) -> Vec<vcs_mem::Span> {
+        let (Some(bind), Some(p)) = (work.bind, work.state.pipeline) else { return Vec::new() };
+        let Ok(HostPipeline { root: Some((_, binding)), .. }) = self.objects.pipeline(p) else { return Vec::new() };
+        let args = work.state.root_args(bind);
+        binding
+            .stages
+            .iter()
+            .flat_map(|s| s.table_uavs.iter())
+            .filter_map(|&(slot, entry)| match args.get(&slot) {
+                Some(RootValue::Table(handle)) => self.objects.buffer_at(handle + u64::from(entry) * 32),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn table_reads(&self, work: &Work) -> Vec<vcs_mem::Span> {
+        let Some(bind) = work.bind else { return Vec::new() };
+        let args: Vec<(u32, RootValue)> = work
+            .state
+            .root_args(bind)
+            .iter()
+            .filter(|(_, v)| matches!(v, RootValue::Table(_)))
+            .map(|(k, v)| (*k, v.clone()))
+            .collect();
+        if args.is_empty() {
+            return Vec::new();
+        }
+        self.objects.table_spans(&args)
+    }
+
     fn record(&self, host: &D3d12Host, rec: &mut D3d12Rec, work: &Work, _: &[Access]) -> Result<(), Skip> {
+        self.record_work(host, rec, work)
+    }
+
+    fn compose(&self, host: &D3d12Host, rec: &mut D3d12Rec, _queue: vcs_graph::Queue, planes: &[vcs_graph::Plane]) {
+        self.composition.record(host, rec, planes);
+    }
+}
+
+impl<O: HostObjects> D3d12Commands<O> {
+    #[allow(clippy::too_many_lines)]
+    fn record_work(&self, host: &D3d12Host, rec: &mut D3d12Rec, work: &Work) -> Result<(), Skip> {
         if matches!(
             work.op,
             Call::Dispatch { .. } | Call::DispatchX { .. } | Call::Draw { .. } | Call::DrawIndexed { .. } | Call::ExecuteIndirect { .. }
@@ -934,6 +999,8 @@ impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
         Ok(())
     }
 }
+
+pub mod compose;
 
 #[cfg(test)]
 mod tests;

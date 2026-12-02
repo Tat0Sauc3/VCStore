@@ -47,6 +47,19 @@ pub trait HostCommands<H: Host>: Send + Sync + 'static {
         accesses: &[Access],
     ) -> Result<(), Skip>;
 
+    /// Title memory `work` reads that its words do not name: the buffers its descriptor
+    /// tables hold views of, as the title's heap holds them now. Default: none.
+    fn table_reads(&self, _work: &Work) -> Vec<vcs_mem::Span> {
+        Vec::new()
+    }
+
+    /// Title memory `work` may write that its words do not name: the buffers of the
+    /// descriptor-table entries its programs write through. They are unnamed writes
+    /// (landed in full). Default: none.
+    fn table_writes(&self, _work: &Work) -> Vec<vcs_mem::Span> {
+        Vec::new()
+    }
+
     /// Records the composition of `planes` into the presenter's output. Default:
     /// nothing (composition is the resource side's).
     fn compose(&self, _host: &H, _rec: &mut H::Recording, _queue: Queue, _planes: &[Plane]) {}
@@ -204,13 +217,18 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
                 return;
             }
         };
-        // What the work reads must be on the card whether or not it runs.
+        // What the work reads must be on the card whether or not it runs: what its words
+        // name, and the buffers its descriptor tables hold views of.
         memory.reads.extend_from_slice(&w.memory.reads);
+        memory.reads.extend(self.commands.table_reads(&w));
         match self.commands.record(host, rec, &w, work.accesses) {
             Ok(()) => {
                 self.stats.recorded(&w.op);
                 memory.writes.extend_from_slice(&w.memory.writes);
                 memory.unnamed.extend_from_slice(&w.memory.unnamed);
+                let written = self.commands.table_writes(&w);
+                memory.reads.extend_from_slice(&written);
+                memory.unnamed.extend(written);
             }
             Err(skip) => {
                 // A work not recorded writes nothing: declaring its writes would land the

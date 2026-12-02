@@ -163,6 +163,7 @@ pub fn binding_of(l: &vcs_res::HostLayout) -> Binding {
                     .chain(s.srvs.iter().map(|v| view(v, ViewKind::Srv)))
                     .chain(s.uavs.iter().map(|v| view(v, ViewKind::Uav)))
                     .collect(),
+                table_uavs: s.table_uavs.iter().map(|&(slot, entry)| (u32::from(slot), entry)).collect(),
             })
             .collect(),
         rects: l.rects,
@@ -170,7 +171,65 @@ pub fn binding_of(l: &vcs_res::HostLayout) -> Binding {
     }
 }
 
+/// Slots of a descriptor table whose buffer views a work is taken to read (the table's
+/// length is the translation's; this many cover what the title's tables hold).
+const TABLE_SLOTS: u64 = 32;
+/// Bytes of a buffer view taken as read at most.
+const TABLE_VIEW_BYTES: u64 = 16 << 20;
+
+/// The title memory the buffer views of the descriptor table at `handle` show, as the
+/// title's heap holds them now (read from title memory: the table may have been written
+/// after `desc`'s last check), each cut to the title resource that holds it (none: not
+/// taken). Images are the textures' host copies; nulls and invalid slots show nothing.
+fn table_buffers(handle: u64) -> Vec<vcs_mem::Span> {
+    table_buffers_from(handle, TABLE_SLOTS)
+}
+
+/// [`table_buffers`] of `slots` slots from `handle`.
+fn table_buffers_from(handle: u64, slots: u64) -> Vec<vcs_mem::Span> {
+    use vcs_mem::TitleMemory;
+    let bytes = (slots * vcs_desc::heap::VIEW_SLOT_BYTES) as usize;
+    let mut raw = vec![0u8; bytes];
+    let none = vcs_mem::PhysSpan::new(vcs_mem::Backing::Pages, vcs_mem::Span::new(0, 0));
+    if vcs_mem::win::ProcessTitle.read(handle, none, &mut raw).is_err() {
+        return Vec::new();
+    }
+    raw.as_chunks::<32>()
+        .0
+        .iter()
+        .filter_map(|slot| match vcs_desc::decode_view(vcs_desc::decode::view_words(slot)) {
+            // Within the title resource that holds it: `mem` refuses a submission that
+            // reads memory it does not know, and a view's record count may run past.
+            Ok(vcs_desc::View::Buffer(b)) if b.address != 0 => {
+                use vcs_gpu_front::Objects;
+                let (_, r) = vcs_device::layer().registry.resource_at(b.address)?;
+                let end = (b.address + b.bytes().clamp(1, TABLE_VIEW_BYTES)).min(r.span.end);
+                (end > b.address).then(|| vcs_mem::Span::new(b.address, end))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
 impl HostObjects for TitleObjects {
+    fn buffer_at(&self, at: u64) -> Option<vcs_mem::Span> {
+        table_buffers_from(at, 1).into_iter().next()
+    }
+
+    fn writable(&self, at: u64) {
+        if let Some(desc) = &self.desc {
+            desc.writable(at);
+        }
+    }
+    fn table_spans(&self, args: &[(u32, vcs_gpu_front::stream::RootValue)]) -> Vec<vcs_mem::Span> {
+        args.iter()
+            .filter_map(|(_, v)| match v {
+                vcs_gpu_front::stream::RootValue::Table(h) => Some(*h),
+                _ => None,
+            })
+            .flat_map(table_buffers)
+            .collect()
+    }
     fn pipeline(&self, id: PipelineId) -> Result<HostPipeline, Skip> {
         let l = match vcs_res::host_binding_of(id.0) {
             vcs_res::HostAsk::Ready(l) => l,

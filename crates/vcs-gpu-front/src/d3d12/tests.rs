@@ -529,6 +529,8 @@ fn clears_of_title_targets_are_recorded() {
         format,
         sample_count: 1,
         flags: 0x1,
+        layout: 0,
+        address: 0,
     };
     for (id, format) in [(7, 28u32), (8, 116)] {
         rig.host.created(ResourceId(id), &target(format)).expect("made");
@@ -666,6 +668,7 @@ fn test_host_binding(stages: &[&vcs_shader::emit::HostShader]) -> crate::binding
                         use_: ViewUse::Title,
                     })
                     .collect(),
+                table_uavs: Vec::new(),
             })
             .collect(),
         rects: false,
@@ -791,6 +794,8 @@ fn a_draw_with_user_data_fills_a_title_render_target() {
                 format: DXGI_FORMAT_R8G8B8A8_UNORM.0 as u32,
                 sample_count: 1,
                 flags: 0x1,
+                layout: 0,
+                address: 0,
             },
         )
         .expect("made");
@@ -849,6 +854,7 @@ fn works_the_host_cannot_bind_yet_are_skipped_with_their_reason() {
             user: Some((0, 1)),
             words: Vec::new(),
             views: vec![RootView { slot: 3, param: 1, kind: ViewKind::Uav, table: false, biased: false, use_: ViewUse::Title }],
+            table_uavs: Vec::new(),
         }],
         rects: false,
         mesh: false,
@@ -883,4 +889,139 @@ fn the_console_store_program_translates() {
     let words: Vec<_> = cs.user_data.iter().map(|u| (u.slot, u.dword, u.root)).collect();
     assert!(words.contains(&(1, 0, vcs_shader::RootType::Constants)), "{words:?}");
     assert!(words.contains(&(1, 1, vcs_shader::RootType::Constants)), "{words:?}");
+}
+
+/// A present's composition: a 32 x 32 plane, red on its left half and green on its
+/// right, drawn scaled into a 16 x 16 output (the title's size is not the window's); the
+/// output, cleared first, shows both halves.
+#[test]
+fn a_composition_draws_its_plane_scaled_into_the_output() {
+    let Some((device, _one)) = device() else { return };
+    let rig = Rig::new(device.clone());
+    let plane = texture(&device, 32, 32, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_COMMON).expect("plane");
+    let output = texture(&device, 16, 16, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_RENDER_TARGET).expect("output");
+    rig.host.register(ResourceId(1), &plane, ResKind::Texture);
+    rig.host.set_output(Some(output.clone()));
+    let commands = D3d12Commands::new(Objects {
+        memory: buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory"),
+        root: None,
+        pipeline: None,
+        binding: None,
+    });
+    // Green, then the left half red, straight on the host copy; then read by shaders.
+    rig.run(|r| {
+        let mut heap = ViewHeap::new(&device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1).expect("rtv heap");
+        let rtv = heap.take();
+        let half = windows::Win32::Foundation::RECT { left: 0, top: 0, right: 16, bottom: 32 };
+        rig.host.barriers(r, &[plane_to(&rig, vcs_graph::State::COMMON, vcs_graph::State::RENDER_TARGET)]);
+        // SAFETY: an open list of ours; the plane is a render target.
+        unsafe {
+            device.CreateRenderTargetView(&plane, None, rtv);
+            r.list.ClearRenderTargetView(rtv, &[0.0, 1.0, 0.0, 1.0], None);
+            r.list.ClearRenderTargetView(rtv, &[1.0, 0.0, 0.0, 1.0], Some(&[half]));
+        }
+        rig.host.barriers(r, &[plane_to(&rig, vcs_graph::State::RENDER_TARGET, vcs_graph::State::SHADER_RESOURCE)]);
+    });
+    let planes = [vcs_graph::Plane {
+        sub: Subresource::new(1, 0),
+        source: vcs_graph::Rect { left: 0, top: 0, right: 32, bottom: 32 },
+        placement: vcs_graph::Placement::FULL,
+        scaling: vcs_graph::Scaling::Default,
+        token: 0,
+    }];
+    // Nine compositions: the first's read-backs of the plane and the output (as the
+    // graph leaves a plane: a shader resource) are read at the ninth; the debug layer
+    // says nothing of their barriers.
+    for _ in 0..9 {
+        rig.run(|r| HostCommands::compose(&commands, &rig.host, r, vcs_graph::Queue::GRAPHICS, &planes));
+    }
+    let row = read_texture(&rig, &output, 16, 16);
+    assert_eq!(&row[..4], &[255, 0, 0, 255], "the left half: red");
+    assert_eq!(&row[15 * 4..16 * 4], &[0, 255, 0, 255], "the right half: green");
+    let errors = rig.host.debug_errors();
+    assert!(errors.is_empty(), "debug layer: {errors:#?}");
+}
+
+/// The composition through the real presentation and capture: a red plane composed
+/// into the swap chain's output, presented, and the frame captured as the run's captures
+/// are (from the output, on the presenting list) is red, not the black the output was
+/// cleared to.
+#[test]
+fn a_composed_plane_is_what_the_capture_shows() {
+    use std::sync::{Arc, Mutex};
+
+    use vcs_gpu_back::d3d12::{CaptureSink, Readback, SwapChain};
+    use vcs_gpu_back::{PresentOutcome, Presenter};
+    use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW};
+    struct Keep(Arc<Mutex<Vec<Readback>>>);
+    impl CaptureSink for Keep {
+        fn wanted(&mut self) -> bool {
+            true
+        }
+        fn taken(&mut self, r: Readback) {
+            self.0.lock().unwrap().push(r);
+        }
+    }
+    let Some((device, _one)) = device() else { return };
+    let rig = Rig::new(device.clone());
+    // SAFETY: a plain window of a system class, destroyed at the end.
+    let hwnd = unsafe {
+        CreateWindowExW(WINDOW_EX_STYLE(0), windows::core::w!("STATIC"), windows::core::w!("vcs-gpu-front capture"), WS_OVERLAPPEDWINDOW, 0, 0, 64, 32, None, None, None, None)
+    }
+    .expect("window");
+    let mut chain = SwapChain::new(&rig.host, rig.queue, hwnd, 64, 32, DXGI_FORMAT_R8G8B8A8_UNORM).expect("swap chain");
+    assert!(rig.host.output().is_some(), "the chain gives the host its output");
+    let plane = texture(&device, 128, 64, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_COMMON).expect("plane");
+    rig.host.register(ResourceId(1), &plane, ResKind::Texture);
+    rig.run(|r| {
+        let mut heap = ViewHeap::new(&device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1).expect("rtv heap");
+        let rtv = heap.take();
+        rig.host.barriers(r, &[plane_to(&rig, vcs_graph::State::COMMON, vcs_graph::State::RENDER_TARGET)]);
+        // SAFETY: an open list of ours; the plane is a render target.
+        unsafe {
+            device.CreateRenderTargetView(&plane, None, rtv);
+            r.list.ClearRenderTargetView(rtv, &[1.0, 0.0, 0.0, 1.0], None);
+        }
+        rig.host.barriers(r, &[plane_to(&rig, vcs_graph::State::RENDER_TARGET, vcs_graph::State::SHADER_RESOURCE)]);
+    });
+    let commands = D3d12Commands::new(Objects {
+        memory: buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory"),
+        root: None,
+        pipeline: None,
+        binding: None,
+    });
+    let planes = [vcs_graph::Plane {
+        sub: Subresource::new(1, 0),
+        source: vcs_graph::Rect { left: 0, top: 0, right: 0, bottom: 0 },
+        placement: vcs_graph::Placement::FULL,
+        scaling: vcs_graph::Scaling::Default,
+        token: 0,
+    }];
+    rig.run(|r| HostCommands::compose(&commands, &rig.host, r, vcs_graph::Queue::GRAPHICS, &planes));
+    let kept = Arc::new(Mutex::new(Vec::new()));
+    chain.set_capture(Some(Box::new(Keep(Arc::clone(&kept)))));
+    assert!(matches!(chain.present(&rig.host, rig.queue, &planes), PresentOutcome::Shown { .. }));
+    let r = kept.lock().unwrap().pop().expect("a capture");
+    let start = std::time::Instant::now();
+    while rig.host.queue_completed(r.queue) < r.value {
+        assert!(start.elapsed() < Duration::from_secs(10), "the copy finishes");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let rgba = r.rgba().expect("maps");
+    assert_eq!((r.width, r.height), (64, 32));
+    assert_eq!(&rgba[..4], &[255, 0, 0, 255], "the captured frame shows the plane");
+    assert_eq!(&rgba[rgba.len() - 4..], &[255, 0, 0, 255]);
+    chain.close(&rig.host, rig.queue).expect("closes");
+    // SAFETY: our window.
+    unsafe {
+        let _ = DestroyWindow(hwnd);
+    }
+    let errors = rig.host.debug_errors();
+    assert!(errors.is_empty(), "debug layer: {errors:#?}");
+}
+
+/// Plane 1 from `before` to `after`, as the graph's barriers are made on this host.
+fn plane_to(rig: &Rig, before: vcs_graph::State, after: vcs_graph::State) -> vcs_gpu_back::HostBarrier {
+    let b = vcs_graph::Barrier { target: vcs_graph::Target::Sub(Subresource::new(1, 0)), before, after };
+    vcs_gpu_back::barrier::translate(rig.host.model(), &b, ResKind::Texture, HostKind::Direct)
 }
