@@ -63,13 +63,26 @@ impl Registry {
 
     /// A new resource at `span`: its number.
     pub fn add_resource(&self, span: Span, kind: ResKind, subresources: u32) -> ResourceId {
+        self.add_resource_with_planes(span, kind, subresources, subresources)
+    }
+
+    /// A new resource whose sub-resources repeat `plane_subresources` times per plane.
+    pub fn add_resource_with_planes(
+        &self,
+        span: Span,
+        kind: ResKind,
+        subresources: u32,
+        plane_subresources: u32,
+    ) -> ResourceId {
+        let subresources = subresources.max(1);
         let id = ResourceId(self.number());
         write(&self.resources).insert(
             id,
             ResourceInfo {
                 span,
                 kind,
-                subresources: subresources.max(1),
+                subresources,
+                plane_subresources: plane_subresources.max(1).min(subresources),
                 metadata: None,
             },
         );

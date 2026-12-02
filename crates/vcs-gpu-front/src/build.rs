@@ -248,6 +248,19 @@ fn trace_call(call: &Call) {
     }
 }
 
+/// The corresponding stencil-plane sub-resource for a depth/stencil target, if the
+/// resource has one. D3D12 numbers the stencil plane after the depth plane.
+fn stencil_plane(sub: Subresource, info: &ResourceInfo) -> Option<Subresource> {
+    if info.subresources <= info.plane_subresources || sub.index >= info.plane_subresources {
+        return None;
+    }
+    let index = sub.index.checked_add(info.plane_subresources)?;
+    (index < info.subresources).then_some(Subresource {
+        resource: sub.resource,
+        index,
+    })
+}
+
 struct Builder<'a> {
     objects: &'a dyn Objects,
     /// A wait the console cannot run stopped the list.
@@ -533,8 +546,16 @@ impl Builder<'_> {
                 }
                 None
             }
-            Call::ClearDepth { view, .. } => {
-                u.access(view.sub, State::DEPTH_WRITE);
+            Call::ClearDepth { view, flags, .. } => {
+                if flags & stream::CLEAR_DEPTH != 0 {
+                    u.access(view.sub, State::DEPTH_WRITE);
+                }
+                if flags & stream::CLEAR_STENCIL != 0
+                    && let Some(info) = o.resource(view.sub.resource)
+                    && let Some(stencil) = stencil_plane(view.sub, &info)
+                {
+                    u.access(stencil, State::DEPTH_WRITE);
+                }
                 if let Some(info) = o.resource(view.sub.resource) {
                     u.target(&info, false, true);
                 }
@@ -561,6 +582,11 @@ impl Builder<'_> {
             };
             u.access(d.view.sub, state);
             if let Some(info) = o.resource(d.view.sub.resource) {
+                // This host DSV may be read-only for depth only; its stencil plane remains
+                // writable.
+                if let Some(stencil) = stencil_plane(d.view.sub, &info) {
+                    u.access(stencil, State::DEPTH_WRITE);
+                }
                 u.target(&info, true, !d.read_only);
             }
         }

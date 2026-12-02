@@ -175,6 +175,114 @@ fn a_draw_uses_its_targets_inputs_and_views_and_names_what_it_writes() {
 }
 
 #[test]
+fn depth_stencil_clears_access_only_the_planes_they_clear() {
+    let o = FakeObjects::new();
+    o.resource_with_planes(
+        8,
+        span(0x90_0000, 0x10_000),
+        ResKind::Texture,
+        12,
+        6,
+    );
+    let view = TargetView {
+        sub: Subresource::new(8, 3),
+        format: 45,
+    };
+    let cases = [
+        (stream::CLEAR_DEPTH, vec![Access::new(view.sub, State::DEPTH_WRITE)]),
+        (
+            stream::CLEAR_STENCIL,
+            vec![Access::new(Subresource::new(8, 9), State::DEPTH_WRITE)],
+        ),
+        (
+            stream::CLEAR_DEPTH | stream::CLEAR_STENCIL,
+            vec![
+                Access::new(view.sub, State::DEPTH_WRITE),
+                Access::new(Subresource::new(8, 9), State::DEPTH_WRITE),
+            ],
+        ),
+    ];
+    for (flags, expected) in cases {
+        let built = build(
+            &stream_of(&[Call::ClearDepth {
+                view,
+                flags,
+                depth: 1.0,
+                stencil: 0,
+            }]),
+            &o,
+        );
+        assert_eq!(built.counters.works, 1);
+        assert_eq!(works(&built.list)[0].1, expected, "clear flags {flags:#x}");
+    }
+}
+
+#[test]
+fn a_depth_stencil_draw_tracks_the_writable_stencil_plane() {
+    let o = FakeObjects::new();
+    o.resource_with_planes(
+        8,
+        span(0x90_0000, 0x10_000),
+        ResKind::Texture,
+        2,
+        1,
+    );
+    let calls = [
+        Call::SetTargets {
+            colors: Vec::new(),
+            depth: Some(DepthView {
+                view: TargetView {
+                    sub: Subresource::new(8, 0),
+                    format: 45,
+                },
+                read_only: true,
+            }),
+        },
+        Call::Draw {
+            vertices: 3,
+            instances: 1,
+            first_vertex: 0,
+            first_instance: 0,
+        },
+    ];
+    let built = build(&stream_of(&calls), &o);
+    let accesses = &works(&built.list)[0].1;
+    assert!(accesses.contains(&Access::new(
+        Subresource::new(8, 0),
+        State::DEPTH_READ
+    )));
+    assert!(accesses.contains(&Access::new(
+        Subresource::new(8, 1),
+        State::DEPTH_WRITE
+    )));
+}
+
+#[test]
+fn whole_resource_accesses_include_all_depth_stencil_planes() {
+    let o = FakeObjects::new();
+    o.resource_with_planes(8, span(0x90_0000, 0x10_000), ResKind::Texture, 2, 1)
+        .resource_with_planes(9, span(0xA0_0000, 0x10_000), ResKind::Texture, 2, 1);
+    let built = build(
+        &stream_of(&[Call::CopyResource {
+            dst: vcs_graph::ResourceId(9),
+            src: vcs_graph::ResourceId(8),
+        }]),
+        &o,
+    );
+    let accesses = &works(&built.list)[0].1;
+    for index in 0..2 {
+        assert!(accesses.contains(&Access::new(
+            Subresource::new(8, index),
+            State::COPY_SOURCE
+        )));
+        assert!(accesses.contains(&Access::new(
+            Subresource::new(9, index),
+            State::COPY_DEST
+        )));
+    }
+}
+
+#[test]
 fn a_list_is_cut_at_its_waits_and_its_labels_follow_their_work() {
     let o = objects();
     let mut gfx = graphics_state();

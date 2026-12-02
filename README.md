@@ -23,7 +23,7 @@ Milestone A, in progress. Measured on an RTX 4090 ([progress](docs/progress.md))
 | Loader | `vcs-loader`, `vcs-pe`, `vcs-core` | Loads the executable; emulates AMD-only instructions |
 | Console APIs | `vcs-hle` | The system libraries; every write to title memory goes through `vcs-mem` |
 | Device layer | `vcs-device` | The title's device, queues, lists, fences, heaps and resources |
-| Command lists | `vcs-gpu-front` | Decodes list calls into works; Direct3D 12 encoder |
+| Command lists | `vcs-gpu-front` | Decodes list calls into per-subresource works, including depth/stencil planes; Direct3D 12 encoder |
 | Work graph | `vcs-graph` | Segments between memory waits, built on worker threads |
 | Memory model | `vcs-mem` | Six classes per address range; moves only what each needs |
 | Descriptors | `vcs-desc` | Console descriptors and samplers on the host's heaps |
@@ -39,6 +39,7 @@ Each part in detail: [docs/architecture.md](docs/architecture.md).
 
 - Measure the read-only textures' check on its worker in a longer boot.
 - A boot with the title's own samplers (filters, addressing, anisotropy, LOD, border) in place of the default one: presents/s, and the `samplers:` counts.
+- Verify stencil-plane clears in a debug-layer loading run.
 - On the submission path: decode lists off the title's thread, copy
   stagings with wide stores, split large segments across workers.
 - Measure `VCSTORE_FAULT_OPENS_BLOCK` in a run.
