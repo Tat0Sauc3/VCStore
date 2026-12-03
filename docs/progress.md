@@ -149,6 +149,14 @@ at 20 s (run `20261203-121011`), all 3,195 were on title buffers. Title buffers 
 it (`barrier::title_memory_between`), so these are dropped as expected and no longer
 warned of. No barrier named a texture that was released, refused or never told.
 
+### SSE4a places on an Intel host (2026-12-03)
+
+`INSERTQ` and `EXTRQ` with immediate fields are rewritten at their first trap into a jump
+to code of ours that does the same with plain instructions (#135). i9-12900KS, opening
+sequence to 150 s, A pressed at 20 s: illegal-instruction traps over the run went from
+8,893 (run `20261203-121011`) to 25 (run `20261203-123637`). Three places were rewritten;
+one, whose bytes cross an aligned quadword, is still carried out by the handler.
+
 ## Boot history
 
 Each boot of a title stopped somewhere; the PR that fixed it is named.

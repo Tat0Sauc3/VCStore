@@ -54,6 +54,24 @@
 //! not stays emulated. A line that cannot be written faults in our code as it would at
 //! `clzero` on the console.
 //!
+//! **SSE4a field instructions.** `EXTRQ` and `INSERTQ` with immediate fields (APM vol. 4,
+//! "EXTRQ", "INSERTQ") are six bytes or more (`66`/`F2`, an optional REX, `0F 78`, ModRM, two
+//! immediates), room for a `jmp rel32` to code of ours that does the same with plain
+//! instructions, the field's mask known when the place is rewritten:
+//!
+//! ```text
+//! pushfq ; push rax ; push rcx ; push rdx
+//! movq rax, xmm(dst)                       ; INSERTQ: movq rcx, xmm(src) ; shl rcx, idx
+//! INSERTQ: mov rdx, mask<<idx ; and rcx, rdx ; not rdx ; and rax, rdx ; or rax, rcx
+//! EXTRQ:   shr rax, idx ; mov rdx, mask ; and rax, rdx
+//! push rax ; movlpd xmm(dst), [rsp] ; add rsp, 8   (the upper quadword kept)
+//! pop rdx ; pop rcx ; pop rax ; popfq ; jmp <after the instruction>
+//! ```
+//!
+//! The result is what `console_insn` computes for them, flags and every other register as
+//! they were. The jump and filler bytes are written as one atomic store, so the instruction
+//! must lie inside one aligned quadword; the register forms (four bytes) stay emulated.
+//!
 //! The page is made writable for the store and given its protection back, and the processor's
 //! instruction cache is flushed for the bytes. Another thread that fetched the old bytes
 //! before the store faults on them once more: [`was_patched`] tells the handler to let it
@@ -77,6 +95,8 @@ pub(crate) enum Outcome {
     Wait,
     /// A clearing loop, now a jump to our loop.
     ClzeroLoop,
+    /// An SSE4a field instruction, now a jump to our code for it.
+    Sse4a,
     /// No form that fits: a lone `CLZERO`, an SSE4a instruction, a wait with a prefix.
     NoShortForm,
     /// A clearing loop whose first five bytes cross an aligned quadword.
@@ -90,9 +110,10 @@ pub(crate) enum Outcome {
 }
 
 impl Outcome {
-    const ALL: [Outcome; 7] = [
+    const ALL: [Outcome; 8] = [
         Outcome::Wait,
         Outcome::ClzeroLoop,
+        Outcome::Sse4a,
         Outcome::NoShortForm,
         Outcome::CrossesQuadword,
         Outcome::NoRoomInReach,
@@ -101,13 +122,14 @@ impl Outcome {
     ];
 
     fn patched(self) -> bool {
-        matches!(self, Outcome::Wait | Outcome::ClzeroLoop)
+        matches!(self, Outcome::Wait | Outcome::ClzeroLoop | Outcome::Sse4a)
     }
 
     fn name(self) -> &'static str {
         match self {
             Outcome::Wait => "wait",
             Outcome::ClzeroLoop => "clzero_loop",
+            Outcome::Sse4a => "sse4a",
             Outcome::NoShortForm => "no_short_form",
             Outcome::CrossesQuadword => "crosses_quadword",
             Outcome::NoRoomInReach => "no_room_in_reach",
@@ -121,7 +143,7 @@ impl Outcome {
 static SITES: LazyLock<Mutex<HashMap<u64, Outcome>>> = LazyLock::new(Default::default);
 
 /// Places by [`Outcome`] (in [`Outcome::ALL`]'s order), since the start.
-static COUNTS: [AtomicU32; 7] = [const { AtomicU32::new(0) }; 7];
+static COUNTS: [AtomicU32; 8] = [const { AtomicU32::new(0) }; 8];
 
 fn sites() -> std::sync::MutexGuard<'static, HashMap<u64, Outcome>> {
     SITES.lock().unwrap_or_else(|e| e.into_inner())
@@ -227,7 +249,7 @@ pub(crate) fn was_patched(at: u64, now: [Option<u8>; 3]) -> bool {
             now,
             [Some(0xf3), Some(0x90), Some(0x90)] | [Some(0x0f), Some(0x1f), Some(_)]
         ),
-        Outcome::ClzeroLoop => now[0] == Some(0xe9),
+        Outcome::ClzeroLoop | Outcome::Sse4a => now[0] == Some(0xe9),
         _ => false,
     }
 }
@@ -295,10 +317,16 @@ static BLOCKS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
 /// [`LOOP_STUB`] bytes of code memory from which a jump reaches `back` and to which one from
 /// `at` reaches.
 fn stub_room(at: usize, back: usize) -> Option<usize> {
+    room(at, back, LOOP_STUB)
+}
+
+/// `bytes` of code memory from which a jump reaches `back` and to which one from `at`
+/// reaches.
+fn room(at: usize, back: usize, bytes: usize) -> Option<usize> {
     use crate::code_place::{STUBS_LEN, jump, near};
     let mut blocks = BLOCKS.lock().unwrap_or_else(|e| e.into_inner());
     let fits = |&(start, used): &(usize, usize)| {
-        used + LOOP_STUB <= STUBS_LEN
+        used + bytes <= STUBS_LEN
             && jump(at, start).is_some()
             && jump(start + STUBS_LEN, back).is_some()
     };
@@ -311,8 +339,164 @@ fn stub_room(at: usize, back: usize) -> Option<usize> {
     };
     let (start, used) = &mut blocks[i];
     let to = *start + *used;
-    *used += LOOP_STUB;
+    *used += bytes;
     Some(to)
+}
+
+/// Bytes our code for one SSE4a instruction takes in a block (at most 61, rounded up).
+const SSE4A_STUB: usize = 64;
+
+/// An SSE4a field instruction with immediate fields (APM vol. 4, "EXTRQ", "INSERTQ"): XMM
+/// register numbers and the length and index bytes as encoded (bits 5:0 used, length 0
+/// meaning 64).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Sse4a {
+    /// `EXTRQ xmm(dst), len, idx`.
+    Extrq { dst: u8, len: u8, idx: u8 },
+    /// `INSERTQ xmm(dst), xmm(src), len, idx`.
+    Insertq { dst: u8, src: u8, len: u8, idx: u8 },
+}
+
+/// The field mask for an SSE4a length: bits 5:0, 0 meaning 64.
+const fn field_mask(len: u8) -> u64 {
+    match len & 63 {
+        0 => u64::MAX,
+        n => (1u64 << n) - 1,
+    }
+}
+
+/// `movq r64(gpr), xmm(x)` (`66 REX.W 0F 7E /r`).
+fn movq_from(gpr: u8, x: u8) -> [u8; 5] {
+    [0x66, 0x48 | (x >> 3) << 2, 0x0f, 0x7e, 0xc0 | (x & 7) << 3 | gpr]
+}
+
+/// Our code, at `to`, for `insn`, ending in a jump to `back`.
+fn sse4a_stub(insn: Sse4a, to: usize, back: usize) -> Option<Vec<u8>> {
+    let mut out = vec![0x9c, 0x50, 0x51, 0x52]; // pushfq; push rax; push rcx; push rdx
+    let dst = match insn {
+        Sse4a::Extrq { dst, len, idx } => {
+            out.extend(movq_from(0, dst)); // movq rax, xmm(dst)
+            if idx & 63 != 0 {
+                out.extend([0x48, 0xc1, 0xe8, idx & 63]); // shr rax, idx
+            }
+            out.extend([0x48, 0xba]); // mov rdx, mask
+            out.extend(field_mask(len).to_le_bytes());
+            out.extend([0x48, 0x21, 0xd0]); // and rax, rdx
+            dst
+        }
+        Sse4a::Insertq { dst, src, len, idx } => {
+            out.extend(movq_from(0, dst)); // movq rax, xmm(dst)
+            out.extend(movq_from(1, src)); // movq rcx, xmm(src)
+            if idx & 63 != 0 {
+                out.extend([0x48, 0xc1, 0xe1, idx & 63]); // shl rcx, idx
+            }
+            out.extend([0x48, 0xba]); // mov rdx, mask << idx
+            out.extend((field_mask(len) << (idx & 63)).to_le_bytes());
+            out.extend([0x48, 0x21, 0xd1]); // and rcx, rdx
+            out.extend([0x48, 0xf7, 0xd2]); // not rdx
+            out.extend([0x48, 0x21, 0xd0]); // and rax, rdx
+            out.extend([0x48, 0x09, 0xc8]); // or rax, rcx
+            dst
+        }
+    };
+    out.push(0x50); // push rax
+    out.push(0x66); // movlpd xmm(dst), [rsp]
+    if dst >= 8 {
+        out.push(0x44);
+    }
+    out.extend([0x0f, 0x12, 0x04 | (dst & 7) << 3, 0x24]);
+    out.extend([0x48, 0x83, 0xc4, 0x08]); // add rsp, 8
+    out.extend([0x5a, 0x59, 0x58, 0x9d]); // pop rdx; pop rcx; pop rax; popfq
+    out.extend(crate::code_place::jump(to + out.len(), back)?);
+    debug_assert!(out.len() <= SSE4A_STUB);
+    Some(out)
+}
+
+/// Rewrites the SSE4a instruction `code` (its bytes, prefixes included) at `at` once per
+/// place, as the module says; logs it. Returns whether the place is a jump to our code now.
+pub(crate) fn patch_sse4a_once(at: u64, code: &[u8], insn: Sse4a) -> bool {
+    let mut sites = sites();
+    if let Some(&o) = sites.get(&at) {
+        return o.patched();
+    }
+    if !is_code(at) {
+        return false;
+    }
+    // SAFETY: the faulting instruction's own bytes, which the handler just decoded.
+    let result = unsafe { patch_sse4a(at, code, insn) };
+    record(&mut sites, at, result.err().unwrap_or(Outcome::Sse4a));
+    drop(sites);
+    let place = crate::crash::locate(at as usize);
+    match result {
+        Ok(to) => tracing::info!("SSE4a site patched: {insn:?} at {place} now runs at {to:#x}"),
+        Err(why) => tracing::warn!("SSE4a site not patched: {insn:?} at {place}: {why:?}"),
+    }
+    result.is_ok()
+}
+
+/// Rewrites the SSE4a instruction at `at` (see [`patch_sse4a_once`]); returns where our code
+/// is.
+///
+/// # Safety
+/// `at..at + code.len()` is code of this process, readable.
+unsafe fn patch_sse4a(at: u64, code: &[u8], insn: Sse4a) -> Result<usize, Outcome> {
+    if code.len() < 5 {
+        return Err(Outcome::NoShortForm);
+    }
+    if (at & 7) as usize + code.len() > 8 {
+        return Err(Outcome::CrossesQuadword);
+    }
+    let a = at as usize;
+    let back = a + code.len();
+    let to = room(a, back, SSE4A_STUB).ok_or(Outcome::NoRoomInReach)?;
+    let stub = sse4a_stub(insn, to, back).ok_or(Outcome::NoRoomInReach)?;
+    let mut patch = crate::code_place::jump(a, to).ok_or(Outcome::NoRoomInReach)?.to_vec();
+    patch.resize(code.len(), 0x90); // never run: the jump goes past them
+    // SAFETY: our own code memory (read, write, execute), which nothing runs yet.
+    unsafe {
+        std::ptr::copy_nonoverlapping(stub.as_ptr(), to as *mut u8, stub.len());
+        FlushInstructionCache(GetCurrentProcess(), to as *const _, stub.len());
+    }
+    // SAFETY: the instruction's bytes, inside one aligned quadword.
+    unsafe { store_in_quadword(at, code, &patch) }.map(|()| to)
+}
+
+/// Replaces `old` at `at` with `new` (as long) by one atomic store of the aligned quadword
+/// holding them, if the bytes there are still `old`.
+///
+/// # Safety
+/// `at..at + old.len()` is code of this process, inside one aligned quadword.
+unsafe fn store_in_quadword(at: u64, old: &[u8], new: &[u8]) -> Result<(), Outcome> {
+    let n = old.len();
+    let mut old_protect = 0u32;
+    // SAFETY: changes the protection of the bytes' page only (inside one quadword).
+    if unsafe { VirtualProtect(at as *const _, n, PAGE_EXECUTE_READWRITE, &mut old_protect) } == 0 {
+        return Err(Outcome::NotWritable);
+    }
+    let shift = (at & 7) * 8;
+    let mask = (if n == 8 { u64::MAX } else { (1u64 << (n * 8)) - 1 }) << shift;
+    let word_of = |b: &[u8]| {
+        let mut q = [0u8; 8];
+        q[..n].copy_from_slice(b);
+        u64::from_le_bytes(q) << shift
+    };
+    // SAFETY: the aligned quadword holding the bytes, writable now.
+    let word = unsafe { AtomicU64::from_ptr((at & !7) as *mut u64) };
+    let now = word.load(Ordering::Acquire);
+    let result = if now & mask != word_of(old) {
+        Err(Outcome::BytesChanged)
+    } else {
+        word.compare_exchange(now, now & !mask | word_of(new), Ordering::AcqRel, Ordering::Acquire)
+            .map(|_| ())
+            .map_err(|_| Outcome::BytesChanged)
+    };
+    let mut was = 0u32;
+    // SAFETY: gives the page the protection it had; flushes our own code's bytes.
+    unsafe {
+        VirtualProtect(at as *const _, n, old_protect, &mut was);
+        FlushInstructionCache(GetCurrentProcess(), at as *const _, n);
+    }
+    result
 }
 
 /// Our loop, at `to`, for the clearing loop `code` (its bytes from `clzero` to the end of
@@ -520,6 +704,77 @@ mod tests {
             let f: extern "C" fn() = std::mem::transmute(page.at(3) as *const ());
             f();
         }
+    }
+
+    /// Runs `site` (an SSE4a instruction on xmm0 and xmm1) patched, in a function that loads
+    /// xmm0 and xmm1 from `regs`, sets the carry flag, runs the place, and stores xmm0, the
+    /// carry flag and rcx; returns them.
+    fn run_patched(site: &[u8], insn: Sse4a, regs: [u64; 4]) -> ([u64; 2], u8, u64) {
+        let mut code = vec![
+            0xf3, 0x0f, 0x6f, 0x01, // movdqu xmm0, [rcx]
+            0xf3, 0x0f, 0x6f, 0x49, 0x10, // movdqu xmm1, [rcx+16]
+            0x49, 0x89, 0xc8, // mov r8, rcx
+            0xf9, // stc
+        ];
+        let at = 3 + code.len();
+        code.extend(site);
+        code.extend([
+            0x0f, 0x92, 0xc0, // setc al
+            0x41, 0x88, 0x40, 0x20, // mov [r8+32], al
+            0x49, 0x89, 0x48, 0x28, // mov [r8+40], rcx
+            0xf3, 0x41, 0x0f, 0x7f, 0x00, // movdqu [r8], xmm0
+            0xc3, // ret
+        ]);
+        let page = CodePage::new(3, &code);
+        // SAFETY: our page; the place is the instruction just written.
+        let to = unsafe { patch_sse4a(page.at(at), site, insn) }.expect("patched");
+        assert_eq!(page.bytes(at, 1), [0xe9], "a jump to our code at {to:#x}");
+        let mut buf = [0u64; 6];
+        buf[..4].copy_from_slice(&regs);
+        // SAFETY: the function above, which writes 48 bytes at its argument.
+        unsafe {
+            let f: extern "C" fn(*mut u64) = std::mem::transmute(page.at(3) as *const ());
+            f(buf.as_mut_ptr());
+        }
+        ([buf[0], buf[1]], buf[4] as u8, buf[5])
+    }
+
+    /// #135: an `INSERTQ` or `EXTRQ` with immediate fields becomes a jump to our code, which
+    /// gives what the emulator gives (the upper quadword kept), the flags and the general
+    /// registers as they were.
+    #[test]
+    fn sse4a_sites_run_as_our_code_and_match_the_emulator() {
+        let (dst, dst_hi, src, src_hi) = (0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210u64, 0xa5a5_5a5a_dead_beefu64, 0x1111_2222_3333_4444u64);
+        for (len, idx) in [(0u8, 0u8), (1, 0), (8, 8), (16, 48), (63, 1), (32, 40), (5, 63), (4, 60), (0x48, 0x43)] {
+            let ins = [0xf2, 0x0f, 0x78, 0xc1, len, idx]; // insertq xmm0, xmm1, len, idx
+            let (x, cf, rcx) = run_patched(&ins, Sse4a::Insertq { dst: 0, src: 1, len, idx }, [dst, dst_hi, src, src_hi]);
+            assert_eq!(x, [crate::console_insn::insertq(dst, src, len, idx), dst_hi], "insertq {len} {idx}");
+            assert_eq!(cf, 1, "flags as they were");
+            assert_ne!(rcx, 0, "rcx as it was");
+            let ext = [0x66, 0x0f, 0x78, 0xc0, len, idx]; // extrq xmm0, len, idx
+            let (x, cf, _) = run_patched(&ext, Sse4a::Extrq { dst: 0, len, idx }, [dst, dst_hi, src, src_hi]);
+            assert_eq!(x, [crate::console_insn::extrq(dst, len, idx), dst_hi], "extrq {len} {idx}");
+            assert_eq!(cf, 1);
+        }
+    }
+
+    /// Registers past xmm7 take REX.R in our code; a place across a quadword or too short is
+    /// left alone.
+    #[test]
+    fn sse4a_registers_past_xmm7_and_places_left_alone() {
+        assert_eq!(movq_from(0, 9), [0x66, 0x4c, 0x0f, 0x7e, 0xc8], "movq rax, xmm9");
+        assert_eq!(movq_from(1, 2), [0x66, 0x48, 0x0f, 0x7e, 0xd1], "movq rcx, xmm2");
+        let stub = sse4a_stub(Sse4a::Extrq { dst: 12, len: 8, idx: 0 }, 0x1000, 0x2000).expect("in reach");
+        let movlpd = [0x66, 0x44, 0x0f, 0x12, 0x24, 0x24];
+        assert!(stub.windows(6).any(|w| w == movlpd), "movlpd xmm12, [rsp]: {stub:02x?}");
+        let ins = [0xf2, 0x0f, 0x78, 0xc1, 8, 8];
+        let page = CodePage::new(5, &ins);
+        // SAFETY: our page.
+        unsafe {
+            assert_eq!(patch_sse4a(page.at(5), &ins, Sse4a::Insertq { dst: 0, src: 1, len: 8, idx: 8 }), Err(Outcome::CrossesQuadword));
+            assert_eq!(patch_sse4a(page.at(5), &ins[..4], Sse4a::Insertq { dst: 0, src: 1, len: 8, idx: 8 }), Err(Outcome::NoShortForm));
+        }
+        assert_eq!(page.bytes(5, 6), ins, "left as it was");
     }
 
     #[test]

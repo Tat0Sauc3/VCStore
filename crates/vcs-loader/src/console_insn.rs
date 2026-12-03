@@ -101,6 +101,14 @@ pub fn emulate(context: &mut CONTEXT) -> i32 {
             site_patch::patch_once(context.Rip, true);
         }
         Insn::Clzero { addr32: false } => {}
+        // Immediate fields: the place becomes a jump to code of ours that does the same; this
+        // time the instruction is still carried out here, below.
+        Insn::Extrq { dst, fields: Fields::Imm { len, idx } } => {
+            sse4a_site(context.Rip, &code, decoded.len, site_patch::Sse4a::Extrq { dst, len, idx });
+        }
+        Insn::Insertq { dst, src, fields: Fields::Imm { len, idx } } => {
+            sse4a_site(context.Rip, &code, decoded.len, site_patch::Sse4a::Insertq { dst, src, len, idx });
+        }
         _ => site_patch::no_short_form(context.Rip),
     }
     if decoded.insn == (Insn::Clzero { addr32: false }) && context.EFlags & TRAP_FLAG == 0 {
@@ -128,6 +136,18 @@ pub fn emulate(context: &mut CONTEXT) -> i32 {
     }
     context.Rip = context.Rip.wrapping_add(decoded.len as u64);
     EMULATED
+}
+
+/// Rewrites the SSE4a place at `at` (`len` bytes, read from `code`) once, or counts it as one
+/// no rewrite fits.
+fn sse4a_site(at: u64, code: &HostCode, len: usize, insn: site_patch::Sse4a) {
+    let bytes: Option<Vec<u8>> = (0..len).map(|i| code.byte(i)).collect();
+    match bytes {
+        Some(b) => {
+            site_patch::patch_sse4a_once(at, &b, insn);
+        }
+        None => site_patch::no_short_form(at),
+    }
 }
 
 /// An instruction this module emulates, with its operands.
@@ -376,7 +396,7 @@ fn field_mask(len: u8) -> u64 {
 /// undefined; this is the caller's job, as only the low quadword is passed here). When
 /// `idx + len > 64` the manual leaves the result undefined; this implementation reads bits
 /// past 63 as 0.
-fn extrq(src: u64, len: u8, idx: u8) -> u64 {
+pub(crate) fn extrq(src: u64, len: u8, idx: u8) -> u64 {
     let idx = u32::from(idx & 63);
     (src >> idx) & field_mask(len)
 }
@@ -387,7 +407,7 @@ fn extrq(src: u64, len: u8, idx: u8) -> u64 {
 ///
 /// As for [`extrq`], the destination's upper quadword is kept, and when `idx + len > 64`
 /// (undefined in the manual) the field bits that would land past bit 63 are dropped.
-fn insertq(dst: u64, src: u64, len: u8, idx: u8) -> u64 {
+pub(crate) fn insertq(dst: u64, src: u64, len: u8, idx: u8) -> u64 {
     let idx = u32::from(idx & 63);
     let mask = field_mask(len) << idx;
     (dst & !mask) | ((src << idx) & mask)
@@ -1863,6 +1883,81 @@ mod tests {
             TRAPS.fetch_add(1, Ordering::Relaxed);
             emulate(context)
         }
+    }
+
+    /// Illegal instructions raised in the SSE4a test's code page, and that page (apart from
+    /// [`TRAP_PAGE`], so the two tests may run at once).
+    static SSE4A_TRAPS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static SSE4A_PAGE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+    unsafe extern "system" fn count_and_emulate_sse4a(
+        info: *mut windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_POINTERS,
+    ) -> i32 {
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::Foundation::EXCEPTION_ILLEGAL_INSTRUCTION;
+        // SAFETY: the system passes valid exception pointers.
+        unsafe {
+            let context = &mut *(*info).ContextRecord;
+            if (*(*info).ExceptionRecord).ExceptionCode != EXCEPTION_ILLEGAL_INSTRUCTION
+                || context.Rip & !(PAGE - 1) != SSE4A_PAGE.load(Ordering::Relaxed)
+            {
+                return NOT_EMULATED;
+            }
+            SSE4A_TRAPS.fetch_add(1, Ordering::Relaxed);
+            emulate(context)
+        }
+    }
+
+    /// Whether this CPU has SSE4a (CPUID `Fn8000_0001_ECX[6]`).
+    fn host_has_sse4a() -> bool {
+        use std::arch::x86_64::__cpuid;
+        __cpuid(0x8000_0000).eax >= 0x8000_0001 && __cpuid(0x8000_0001).ecx & (1 << 6) != 0
+    }
+
+    /// Issue #135: an `INSERTQ` with immediate fields trapped on every run on a host without
+    /// SSE4a. Its first trap is carried out here and rewrites the place; then it runs as our
+    /// code, with no trap, giving the same result.
+    #[test]
+    fn an_insertq_place_stops_trapping_after_its_first_hit() {
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            AddVectoredExceptionHandler, RemoveVectoredExceptionHandler,
+        };
+        let code = [
+            0xf3, 0x0f, 0x6f, 0x01, // movdqu xmm0, [rcx]
+            0xf3, 0x0f, 0x6f, 0x49, 0x10, // movdqu xmm1, [rcx+16]
+            0xf2, 0x0f, 0x78, 0xc1, 12, 20, // insertq xmm0, xmm1, 12, 20
+            0xf3, 0x0f, 0x7f, 0x01, // movdqu [rcx], xmm0
+            0xc3, // ret
+        ];
+        let page = code_page(&[(0, &code)]);
+        // SAFETY: the function above.
+        let f: extern "C" fn(*mut u64) = unsafe { std::mem::transmute(page as *const ()) };
+        let (dst, hi, src) = (0x0123_4567_89ab_cdefu64, 0x55u64, 0xfff_u64);
+        let want = [insertq(dst, src, 12, 20), hi];
+        SSE4A_PAGE.store(page, Ordering::Relaxed);
+        // SAFETY: our handler, removed below.
+        let handler = unsafe { AddVectoredExceptionHandler(1, Some(count_and_emulate_sse4a)) };
+        assert!(!handler.is_null());
+        let run = || {
+            let mut regs = [dst, hi, src, 0];
+            f(regs.as_mut_ptr());
+            [regs[0], regs[1]]
+        };
+        assert_eq!(run(), want, "first run");
+        if !host_has_sse4a() {
+            assert_eq!(SSE4A_TRAPS.load(Ordering::Relaxed), 1, "one trap, at the first run");
+            assert_eq!(site_patch::outcome(page + 9), Some(site_patch::Outcome::Sse4a));
+            // SAFETY: our page.
+            assert_eq!(unsafe { *((page + 9) as *const u8) }, 0xe9, "a jump at the place");
+        }
+        SSE4A_TRAPS.store(0, Ordering::Relaxed);
+        for call in 0..3 {
+            assert_eq!(run(), want, "call {call}");
+        }
+        assert_eq!(SSE4A_TRAPS.load(Ordering::Relaxed), 0, "no trap after");
+        // SAFETY: ours, added above.
+        unsafe { RemoveVectoredExceptionHandler(handler) };
     }
 
     /// Unrolled clearing loops of the kind compilers make: five loops 0x20 bytes apart, each
