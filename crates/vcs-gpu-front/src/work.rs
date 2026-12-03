@@ -257,6 +257,7 @@ pub const fn is_work(call: &Call) -> bool {
             | Call::ExecuteIndirect { .. }
             | Call::CopyBuffer { .. }
             | Call::CopyResource { .. }
+            | Call::CopyTexture { .. }
             | Call::CopyMemory { .. }
             | Call::FillMemory { .. }
             | Call::ClearTarget { .. }

@@ -2032,6 +2032,139 @@ pub fn buffer_copy_ok(dst: &D3D12_RESOURCE_DESC, dst_offset: u64, src: &D3D12_RE
     Ok(())
 }
 
+/// One side of a texture-region copy as D3D12 sees it: a host texture's subresource, or
+/// a footprint placed at an offset of a buffer.
+#[derive(Clone, Copy)]
+pub enum CopySide<'a> {
+    Texture(&'a D3D12_RESOURCE_DESC, u32),
+    Placed(u64, &'a D3D12_SUBRESOURCE_FOOTPRINT),
+}
+
+/// The texel width and height of a format's element: 4 for block-compressed formats.
+const fn block(format: u32) -> u32 {
+    if matches!(format, 70..=84 | 94..=99) { 4 } else { 1 }
+}
+
+/// The bytes of a block-compressed format's block (`None` for other formats).
+const fn block_bytes(format: u32) -> Option<u32> {
+    match format {
+        70..=72 | 79..=81 => Some(8),
+        73..=78 | 82..=84 | 94..=99 => Some(16),
+        _ => None,
+    }
+}
+
+/// Whether a copy between textures of these formats reinterprets blocks of a
+/// block-compressed one as texels of an uncompressed one of the block's size (64-bit:
+/// four 16-bit or two 32-bit channels; 128-bit: four 32-bit channels), as D3D12 copies
+/// them (a card compressing textures writes its blocks so).
+fn reinterprets(a: u32, b: u32) -> bool {
+    use vcs_desc::formats::family;
+    let texel_bytes = |f: u32| match family(f) {
+        1 => Some(16),
+        9 | 15 => Some(8),
+        _ => None,
+    };
+    match (block_bytes(a), block_bytes(b)) {
+        (Some(n), None) => texel_bytes(b) == Some(n),
+        (None, Some(n)) => texel_bytes(a) == Some(n),
+        _ => false,
+    }
+}
+
+impl CopySide<'_> {
+    /// Its format and its size in texels (the subresource's mip level for a texture).
+    fn extent(&self) -> Result<(u32, [u32; 3]), &'static str> {
+        match *self {
+            Self::Texture(d, index) => {
+                if d.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER || d.Dimension == D3D12_RESOURCE_DIMENSION_UNKNOWN {
+                    return Err("a texture-region copy naming a buffer by subresource");
+                }
+                let mips = u32::from(d.MipLevels.max(1));
+                let three_d = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+                let layers = if three_d { 1 } else { u32::from(d.DepthOrArraySize.max(1)) };
+                // Depth with stencil copies one plane at a time, and the host keeps the
+                // depth plane alone: a second plane is past the host's subresources.
+                if index >= mips * layers {
+                    return Err("a texture-region copy of a subresource past the host's copy");
+                }
+                let mip = index % mips;
+                let w = u32::try_from((d.Width >> mip).max(1)).map_err(|_| "a texture wider than D3D12 copies")?;
+                let h = (d.Height >> mip).max(1);
+                let z = if three_d { (u32::from(d.DepthOrArraySize) >> mip).max(1) } else { 1 };
+                Ok((d.Format.0 as u32, [w, h, z]))
+            }
+            Self::Placed(offset, f) => {
+                if !offset.is_multiple_of(u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT)) {
+                    return Err("a texture-region copy placed off the PC's 512-byte placement");
+                }
+                if f.RowPitch == 0 || !f.RowPitch.is_multiple_of(D3D12_TEXTURE_DATA_PITCH_ALIGNMENT) {
+                    return Err("a texture-region copy whose row pitch is not a multiple of 256 bytes");
+                }
+                Ok((f.Format.0 as u32, [f.Width, f.Height, f.Depth]))
+            }
+        }
+    }
+}
+
+/// Whether `CopyTextureRegion(dst, at, src, area)` is one D3D12 takes: a texture on at
+/// least one side, formats of one family (or one size, castable, between textures), the
+/// region inside both sides, on whole blocks of a block-compressed format.
+///
+/// # Errors
+/// Why D3D12 would refuse it.
+pub fn texture_copy_ok(dst: CopySide<'_>, at: [u32; 3], src: CopySide<'_>, area: Option<&D3D12_BOX>) -> Result<(), &'static str> {
+    use vcs_desc::formats::{castable_bits, family};
+    if matches!((dst, src), (CopySide::Placed(..), CopySide::Placed(..))) {
+        return Err("a texture-region copy between two placed footprints");
+    }
+    let (df, dsize) = dst.extent()?;
+    let (sf, ssize) = src.extent()?;
+    let both_textures = matches!((dst, src), (CopySide::Texture(..), CopySide::Texture(..)));
+    let castable = both_textures && castable_bits(df) != 0 && castable_bits(df) == castable_bits(sf);
+    let reinterpreted = both_textures && reinterprets(df, sf);
+    if family(df) != family(sf) && !castable && !reinterpreted {
+        return Err("a texture-region copy between formats D3D12 does not copy between");
+    }
+    let (lo, hi) = match area {
+        Some(b) => ([b.left, b.top, b.front], [b.right, b.bottom, b.back]),
+        None => ([0; 3], ssize),
+    };
+    // A reinterpreting copy moves one block per texel: its region, in the source's
+    // units, is that many texels or blocks on the other side.
+    let scale = |len: u32, i: usize| -> Option<u32> {
+        if !reinterpreted || i == 2 {
+            Some(len)
+        } else if block(df) > 1 {
+            len.checked_mul(block(df))
+        } else {
+            Some(len.div_ceil(block(sf)))
+        }
+    };
+    let bw = if reinterpreted { 1 } else { block(sf).max(block(df)) };
+    for i in 0..3 {
+        if lo[i] >= hi[i] {
+            return Err("a texture-region copy of an empty region");
+        }
+        if hi[i] > ssize[i] {
+            return Err("a texture-region copy from past its source");
+        }
+        let len = scale(hi[i] - lo[i], i).ok_or("a texture-region copy to past its destination")?;
+        // A region ending at the edge of a compressed destination's mip may cover only
+        // part of its last block.
+        let room = if reinterpreted && block(df) > 1 { dsize[i].next_multiple_of(block(df)) } else { dsize[i] };
+        if at[i].checked_add(len).is_none_or(|end| end > room) {
+            return Err("a texture-region copy to past its destination");
+        }
+        // Whole blocks in width and height: a region may end at the edge of its mip.
+        let edge = |v: u32, size: u32| v.is_multiple_of(bw) || v == size;
+        if i < 2 && bw > 1 && !(lo[i].is_multiple_of(bw) && at[i].is_multiple_of(bw) && edge(hi[i], ssize[i])) {
+            return Err("a texture-region copy of part of a compressed block");
+        }
+    }
+    Ok(())
+}
+
 /// The device's casting interface, if it makes resources castable to formats outside
 /// their family (`RelaxedFormatCastingSupported`, with enhanced barriers: such resources
 /// are made in the common layout, which both barrier models take).

@@ -782,6 +782,57 @@ fn copies_d3d12_would_refuse_are_refused() {
     assert!(buffer_copy_ok(&tex(28, 16), 0, &buf(512), 0, 4).is_err());
 }
 
+/// Texture-region copies are checked as D3D12 checks them (no device needed): the
+/// console places footprints at 256 bytes, where D3D12 asks 512.
+#[test]
+fn texture_region_copies_d3d12_would_refuse_are_refused() {
+    use CopySide::{Placed, Texture};
+    let tex = |format: i32, w: u64, mips: u16| D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: w,
+        Height: 64,
+        DepthOrArraySize: 2,
+        MipLevels: mips,
+        Format: DXGI_FORMAT(format),
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    let foot = |format: i32, w: u32, h: u32, pitch: u32| D3D12_SUBRESOURCE_FOOTPRINT { Format: DXGI_FORMAT(format), Width: w, Height: h, Depth: 1, RowPitch: pitch };
+    let rgba = tex(28, 64, 3);
+    let up = foot(28, 64, 64, 256);
+    let b = |l, t, r, bo| D3D12_BOX { left: l, top: t, front: 0, right: r, bottom: bo, back: 1 };
+    assert!(texture_copy_ok(Texture(&rgba, 0), [0; 3], Placed(0, &up), None).is_ok(), "an upload of mip 0");
+    assert!(texture_copy_ok(Placed(1024, &up), [0; 3], Texture(&rgba, 0), None).is_ok(), "a read-back");
+    assert!(texture_copy_ok(Texture(&rgba, 0), [0; 3], Placed(256, &up), None).is_err(), "256-byte placement");
+    assert!(texture_copy_ok(Texture(&rgba, 0), [0; 3], Placed(0, &foot(28, 64, 64, 128)), None).is_err(), "pitch");
+    assert!(texture_copy_ok(Texture(&rgba, 1), [0; 3], Placed(0, &up), None).is_err(), "64 texels into mip 1 (32)");
+    assert!(texture_copy_ok(Texture(&rgba, 1), [0; 3], Placed(0, &up), Some(&b(0, 0, 32, 32))).is_ok(), "a box of it");
+    assert!(texture_copy_ok(Texture(&rgba, 0), [48, 0, 0], Placed(0, &up), Some(&b(0, 0, 32, 32))).is_err(), "past the right edge");
+    assert!(texture_copy_ok(Texture(&rgba, 5), [0; 3], Placed(0, &up), Some(&b(0, 0, 16, 16))).is_ok(), "mip 2 of layer 1 (16 texels)");
+    assert!(texture_copy_ok(Texture(&rgba, 6), [0; 3], Placed(0, &up), None).is_err(), "past 3 mips x 2 layers");
+    assert!(texture_copy_ok(Texture(&rgba, 0), [0; 3], Placed(0, &foot(61, 64, 64, 256)), None).is_err(), "8 against 32 bits");
+    assert!(texture_copy_ok(Texture(&rgba, 0), [0; 3], Texture(&tex(41, 64, 1), 0), None).is_ok(), "castable textures");
+    assert!(texture_copy_ok(Texture(&rgba, 0), [0; 3], Placed(0, &up), Some(&b(8, 0, 8, 4))).is_err(), "empty");
+    let bc = tex(71, 64, 1);
+    let bc_up = foot(71, 64, 64, 256);
+    assert!(texture_copy_ok(Texture(&bc, 0), [4, 8, 0], Placed(0, &bc_up), Some(&b(0, 0, 16, 16))).is_ok(), "whole blocks");
+    assert!(texture_copy_ok(Texture(&bc, 0), [2, 0, 0], Placed(0, &bc_up), Some(&b(0, 0, 16, 16))).is_err(), "half a block");
+    assert!(texture_copy_ok(Placed(0, &up), [0; 3], Placed(0, &up), None).is_err(), "no texture");
+    // Blocks a card compressed, written as 64- or 128-bit texels and copied into the
+    // compressed texture: one texel a block.
+    let blocks = |format| D3D12_RESOURCE_DESC { Height: 16, ..tex(format, 16, 1) };
+    let blocks64 = blocks(17); // R32G32_UINT
+    let blocks128 = blocks(3); // R32G32B32A32_UINT
+    let bc3 = tex(78, 64, 1);
+    assert!(texture_copy_ok(Texture(&bc, 0), [0; 3], Texture(&blocks64, 0), None).is_ok(), "BC1 from 16 x 16 blocks (64 x 64 texels)");
+    assert!(texture_copy_ok(Texture(&bc, 0), [32, 0, 0], Texture(&blocks64, 0), Some(&b(0, 0, 8, 8))).is_ok(), "8 x 8 blocks at 32");
+    assert!(texture_copy_ok(Texture(&bc, 0), [48, 0, 0], Texture(&blocks64, 0), Some(&b(0, 0, 8, 8))).is_err(), "past the right edge");
+    assert!(texture_copy_ok(Texture(&bc3, 0), [0; 3], Texture(&blocks128, 0), None).is_ok(), "BC3 from 128-bit texels");
+    assert!(texture_copy_ok(Texture(&bc3, 0), [0; 3], Texture(&blocks64, 0), None).is_err(), "BC3 blocks are 128 bits");
+    assert!(texture_copy_ok(Texture(&blocks64, 0), [0; 3], Texture(&bc, 0), None).is_ok(), "and back out");
+    assert!(texture_copy_ok(Texture(&bc, 0), [0; 3], Placed(0, &foot(17, 16, 16, 256)), None).is_err(), "not from a footprint");
+}
+
 /// A texture the card only reads: no copy at its creation; a view's ask makes one, filled
 /// before the next submission from the title's bytes (tiled in the console's layout),
 /// detiled; when the title's bytes change, the next submissions fill it again.

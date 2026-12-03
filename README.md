@@ -47,6 +47,10 @@ Each part in detail: [docs/architecture.md](docs/architecture.md).
 - Measure the directory of title memory by address and the heap's table of strides in a boot; then read the fault notes back.
 - On the submission path: decode lists off the title's thread, copy
   stagings with wide stores, split large segments across workers.
+- Texture-region copies (#151): copies into a texture the card only reads land in its
+  host copy only, so a fill after the title writes those bytes replaces them; land them
+  in title memory too. Then the copies still refused by format (96 in the opening), by
+  format pair.
 - Dispatches past 65,535 groups in a dimension now run as several (direct ones, and
   indirect records the normalise pass cuts): a boot with the 5-second line's count of
   cut records and the picture they fill.

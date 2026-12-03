@@ -490,6 +490,61 @@ fn waits_carry_their_engine_and_a_prefetch_wait_must_be_greater_or_equal() {
     assert_eq!(bad.counters.bad_waits, 1, "the prefetch parser waits for greater-or-equal only");
 }
 
+/// A texture-region copy uses the sub-resource it names on a texture side, and on a
+/// placed side the title memory its rows cover (read for a source, written for a
+/// destination) with the buffer holding it.
+#[test]
+fn texture_region_copies_name_their_rows_and_sub_resources() {
+    use vcs_gpu_front::stream::{CopyPlace, Placed};
+    let o = objects();
+    let placed = |address| {
+        CopyPlace::Placed(Placed {
+            address,
+            bytes: 0x300,
+            format: 28,
+            width: 16,
+            height: 4,
+            depth: 1,
+            row_pitch: 256,
+        })
+    };
+    let s = stream_of(&[
+        Call::CopyTexture {
+            dst: CopyPlace::Sub(Subresource::new(7, 2)),
+            at: [0; 3],
+            src: placed(0x60_0100),
+            area: None,
+        },
+        Call::CopyTexture {
+            dst: placed(0x40_0200),
+            at: [0; 3],
+            src: CopyPlace::Sub(Subresource::new(7, 1)),
+            area: None,
+        },
+    ]);
+    let b = build(&s, &o);
+    let ws = works(&b.list);
+    assert_eq!(ws.len(), 2, "copies are works");
+    assert_eq!(ws[0].0.memory.reads, vec![span(0x60_0100, 0x300)]);
+    assert!(ws[0].0.memory.writes.is_empty(), "a texture the host keeps names no title memory");
+    assert_eq!(
+        ws[0].1,
+        vec![
+            Access::new(Subresource::new(6, 0), State::COPY_SOURCE),
+            Access::new(Subresource::new(7, 2), State::COPY_DEST)
+        ]
+    );
+    assert_eq!(ws[1].0.memory.writes, vec![span(0x40_0200, 0x300)]);
+    assert!(ws[1].0.memory.reads.is_empty());
+    assert_eq!(
+        ws[1].1,
+        vec![
+            Access::new(Subresource::new(7, 1), State::COPY_SOURCE),
+            Access::new(Subresource::new(5, 0), State::COPY_DEST)
+        ]
+    );
+}
+
 #[test]
 fn copies_fills_and_clears_name_their_bytes() {
     let o = objects();
