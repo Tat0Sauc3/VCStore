@@ -525,7 +525,10 @@ impl FrameThread {
                             );
                         }
                         let g = vcs_mem::win::guard_stats::take();
-                        tracing::info!(calls = g.calls, pages = g.pages, queries = g.queries, query_ms = g.query_ms, query_longest_us = g.query_longest_us, region_mib = g.region_mib, region_largest_mib = g.region_largest_mib, seeded_pages = g.seeded_pages, "guards in the last 5 s");
+                        // And mem's write-watch questions, with the 64 KiB blocks they
+                        // covered (one question per run of blocks where it can).
+                        let [watch_queries, watch_blocks] = vcs_mem::classed::take_watch_counts();
+                        tracing::info!(calls = g.calls, pages = g.pages, queries = g.queries, query_ms = g.query_ms, query_longest_us = g.query_longest_us, region_mib = g.region_mib, region_largest_mib = g.region_largest_mib, seeded_pages = g.seeded_pages, watch_queries, watch_blocks, "guards in the last 5 s");
                         // The title's DirectStorage reads: enqueued, finished, still pending,
                         // and the time inflating and unpacking took (#77).
                         let d = vcs_hle::modules::dstorage::summary();
