@@ -51,8 +51,8 @@ Each part in detail: [docs/architecture.md](docs/architecture.md).
   cut records and the picture they fill.
 - Measure `VCSTORE_FAULT_OPENS_BLOCK` in a run.
 - Measure `VCSTORE_VIEW_IDLE` and `VCSTORE_VIEW_LRU` in a world-loading boot.
-- Investigate the 163 repeat cache misses, including pipelines with unprimed static samplers,
-  after advancing to a world-loading scene.
+- A world-loading boot with pipelines loaded from the library: images sampled as when made
+  (no posterized light), and which pipelines are still made on a warm boot (6 in the opening).
 - Indirect execution on the host (command signatures are made; every record is bounded on the card before it runs): a boot that shows the 3D scene with no device hang, the clamp counts by reason, and the signatures refused by reason. Mesh dispatches (indirect ones made safe by a pass on the card, direct ones): a census boot, then one with `VCSTORE_MESH_INDIRECT=1`.
 - Measure `VCSTORE_CARD_DIFF` (writes compared on the card) in the opening sequence.
 

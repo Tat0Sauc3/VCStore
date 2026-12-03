@@ -88,6 +88,11 @@ pub fn install(
     });
     tell_translator(&device, vendor);
     crate::pipeline::refused::read_caps(&device);
+    // Before anything else has a static sampler: the list's samplers take the
+    // same places in the driver's table in every run, so pipelines with them
+    // may be kept in the library (`pipeline::samplers`). Never called before,
+    // every such pipeline was compiled again in every run.
+    crate::pipeline::samplers::prime(&device);
     let host = Host {
         messages: device.cast::<ID3D12InfoQueue>().ok(),
         rtvs: Ring::new(&device, D3D12_DESCRIPTOR_HEAP_TYPE_RTV)?,
