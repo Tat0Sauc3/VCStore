@@ -880,11 +880,21 @@ fn load_sharded(
     })
 }
 
-/// A pipeline's name in the library: the hash of what its host
-/// description holds.
+/// A pipeline's name in the library: the translator/settings version and
+/// everything its host description holds.
 pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
+    static TRANSLATION: OnceLock<[u8; 32]> = OnceLock::new();
+    let translation = TRANSLATION.get_or_init(|| crate::shader_cache::Settings::current().digest());
+    name_for(translation, kind, root, code, state)
+}
+
+fn name_for(translation: &[u8], kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
     let mut h = blake3::Hasher::new();
-    for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
+    for part in [translation, kind.as_bytes(), root]
+        .into_iter()
+        .chain(code.iter().copied())
+        .chain([state.as_bytes()])
+    {
         h.update(&(part.len() as u64).to_le_bytes());
         h.update(part);
     }
@@ -1787,14 +1797,78 @@ mod tests {
 
     #[test]
     fn names_change_with_what_goes_into_the_pipeline() {
-        let a = name("graphics", b"root", &[b"vs", b"ps"], "state");
-        assert_eq!(a, name("graphics", b"root", &[b"vs", b"ps"], "state"));
-        assert_ne!(a, name("graphics", b"root", &[b"vs", b"ps2"], "state"));
-        assert_ne!(a, name("graphics", b"root", &[b"vs", b"ps"], "state2"));
-        assert_ne!(a, name("graphics", b"root2", &[b"vs", b"ps"], "state"));
-        assert_ne!(a, name("mesh", b"root", &[b"vs", b"ps"], "state"));
+        let a = name_for(
+            b"translator-v1",
+            "graphics",
+            b"root",
+            &[b"vs", b"ps"],
+            "state",
+        );
+        assert_eq!(
+            a,
+            name_for(
+                b"translator-v1",
+                "graphics",
+                b"root",
+                &[b"vs", b"ps"],
+                "state"
+            )
+        );
+        assert_ne!(
+            a,
+            name_for(
+                b"translator-v2",
+                "graphics",
+                b"root",
+                &[b"vs", b"ps"],
+                "state"
+            )
+        );
+        assert_ne!(
+            a,
+            name_for(
+                b"translator-v1",
+                "graphics",
+                b"root",
+                &[b"vs", b"ps2"],
+                "state"
+            )
+        );
+        assert_ne!(
+            a,
+            name_for(
+                b"translator-v1",
+                "graphics",
+                b"root",
+                &[b"vs", b"ps"],
+                "state2"
+            )
+        );
+        assert_ne!(
+            a,
+            name_for(
+                b"translator-v1",
+                "graphics",
+                b"root2",
+                &[b"vs", b"ps"],
+                "state"
+            )
+        );
+        assert_ne!(
+            a,
+            name_for(b"translator-v1", "mesh", b"root", &[b"vs", b"ps"], "state")
+        );
         // Parts do not run into each other.
-        assert_ne!(a, name("graphics", b"root", &[b"vsp", b"s"], "state"));
+        assert_ne!(
+            a,
+            name_for(
+                b"translator-v1",
+                "graphics",
+                b"root",
+                &[b"vsp", b"s"],
+                "state"
+            )
+        );
     }
 
     /// Inside `name_only` nothing is loaded or made: the first name asked for
@@ -1879,23 +1953,24 @@ mod tests {
         if static_samplers_kept().is_some() {
             return; // set from outside: not the default this checks
         }
-        let plain = name("graphics", b"root", &[b"vs", b"ps"], "state");
+        let name = || name_for(b"translator-test", "graphics", b"root", &[b"vs", b"ps"], "state");
+        let plain = name();
         {
             let _guard = with_static_samplers(true, Some(&[0, 3]));
             assert!(!STATIC_SAMPLERS.get(), "skips the library");
-            let at = name("graphics", b"root", &[b"vs", b"ps"], "state");
+            let at = name();
             assert_ne!(at, plain);
             {
                 let _other = with_static_samplers(true, Some(&[1, 3]));
-                assert_ne!(name("graphics", b"root", &[b"vs", b"ps"], "state"), at, "other places, another name");
+                assert_ne!(name(), at, "other places, another name");
             }
-            assert_eq!(name("graphics", b"root", &[b"vs", b"ps"], "state"), at);
+            assert_eq!(name(), at);
             {
                 let _none = with_static_samplers(false, None);
-                assert_eq!(name("graphics", b"root", &[b"vs", b"ps"], "state"), plain);
+                assert_eq!(name(), plain);
             }
         }
-        assert_eq!(name("graphics", b"root", &[b"vs", b"ps"], "state"), plain);
+        assert_eq!(name(), plain);
     }
 
     #[test]

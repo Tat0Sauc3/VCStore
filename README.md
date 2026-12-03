@@ -29,7 +29,7 @@ Milestone A, in progress. Measured on an RTX 4090 ([progress](docs/progress.md))
 | Memory model | `vcs-mem` | Six classes per address range; moves only what each needs |
 | Descriptors | `vcs-desc` | Console descriptors and samplers on the host's heaps |
 | Shaders | `vcs-shader` | RDNA2 programs to DXIL, wave64 on 32-lane cards |
-| Resources | `vcs-formats`, `vcs-res`, `vcs-pipeline` | Textures, formats, pipelines and their caches |
+| Resources | `vcs-formats`, `vcs-res`, `vcs-pipeline` | Textures, formats and a translator-versioned host-pipeline cache |
 | Back end | `vcs-gpu-back` | Direct3D 12 queues, barriers, landing, pacing, presentation |
 | Program | `vcstore` | `vcstore run`: wires the parts, one window, offline |
 | Measurement | `bench` | Trace replay and probes on the card |
@@ -51,6 +51,8 @@ Each part in detail: [docs/architecture.md](docs/architecture.md).
   cut records and the picture they fill.
 - Measure `VCSTORE_FAULT_OPENS_BLOCK` in a run.
 - Measure `VCSTORE_VIEW_IDLE` and `VCSTORE_VIEW_LRU` in a world-loading boot.
+- Investigate the 163 repeat cache misses, including pipelines with unprimed static samplers,
+  after advancing to a world-loading scene.
 - Indirect execution on the host (command signatures are made; every record is bounded on the card before it runs): a boot that shows the 3D scene with no device hang, the clamp counts by reason, and the signatures refused by reason. Mesh dispatches (indirect ones made safe by a pass on the card, direct ones): a census boot, then one with `VCSTORE_MESH_INDIRECT=1`.
 - Measure `VCSTORE_CARD_DIFF` (writes compared on the card) in the opening sequence.
 

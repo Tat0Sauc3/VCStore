@@ -78,6 +78,22 @@ p90).
   60 s boot through the 4K intro and the next movie, a capture every
   0.15 s (200): no green frame.
 
+### Compiled host-pipeline cache (2026-12-03)
+
+Repeated boots of the same startup, with the same adapter and translation settings:
+
+- The cold run created 407 pipelines; all 407 compile starts were logged within 38 s.
+  The prior 5.4 MB library loaded, but none of its entries matched the new names.
+- The first warm repeat loaded 244 pipelines and created 163, a 60% reduction in compile
+  starts. The library was 10.6 MB and the translation-settings fingerprint matched.
+- Two later repeats, one with a 10 s capture interval, again started 163 compiles. Pipelines
+  with unprimed static samplers bypass the library; these are a candidate for the remaining
+  misses, but have not been attributed individually.
+- Cold-run FPS was 28.8 average (1% low 8.4, 0.1% low 1.3) over 28.5 min. The two-minute
+  warm run averaged 20.3 FPS (1% low 0.7, 0.1% low 0.1); these unequal-duration runs are not
+  an FPS A/B comparison. The no-input runs stopped at an interactive prompt; a scripted
+  pad-A press at T+56.4 showed intro frames, but no world scene was reached within 180 s.
+
 ## Boot history
 
 Each boot of a title stopped somewhere; the PR that fixed it is named.
