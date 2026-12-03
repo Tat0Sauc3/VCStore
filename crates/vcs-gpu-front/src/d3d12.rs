@@ -114,23 +114,8 @@ pub trait HostObjects: Send + Sync + 'static {
     /// The title memory every buffer view of the title's heap shows (as the last check
     /// placed them), for works whose programs pick buffers from the whole heap
     /// ([`crate::binding::Binding::whole_heap`]). Default: none.
-    fn heap_buffers(&self) -> Vec<vcs_mem::Span> {
-        Vec::new()
-    }
-    /// The title memory works whose programs store through the directory of title
-    /// memory by address were seen to write ([`crate::binding::Binding::stores_by_address`]):
-    /// taken as written by each such work. Default: none.
-    fn directory_writes(&self) -> Vec<vcs_mem::Span> {
-        Vec::new()
-    }
-    /// A recorded work declared it may write `spans`. Default: nothing.
-    fn declared(&self, _spans: &[vcs_mem::Span]) {}
-    /// The title memory a work whose programs load through the directory of title memory
-    /// by address may read ([`crate::binding::Binding::reads_by_address`]): the pages
-    /// such works were seen to read, and those `constants` (its root constants, in
-    /// order) name as addresses. Default: none.
-    fn directory_reads(&self, _constants: &[u32]) -> Vec<vcs_mem::Span> {
-        Vec::new()
+    fn heap_buffers(&self) -> Option<Arc<Vec<vcs_mem::Span>>> {
+        None
     }
     /// The console signature the title made as `id`, whether or not the host runs it
     /// (for the indirect census). Default: none.
@@ -1065,38 +1050,6 @@ impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
         }
     }
 
-    fn directory_reads(&self, work: &Work) -> Vec<vcs_mem::Span> {
-        let (Some(bind), Some(p)) = (work.bind, work.state.pipeline) else { return Vec::new() };
-        match self.objects.pipeline(p) {
-            Ok(HostPipeline { root: Some((_, binding)), .. }) if binding.reads_by_address => {
-                let constants: Vec<u32> = work
-                    .state
-                    .root_args(bind)
-                    .values()
-                    .filter_map(|v| match v {
-                        RootValue::Constants { values, .. } => Some(values.iter().copied()),
-                        _ => None,
-                    })
-                    .flatten()
-                    .collect();
-                self.objects.directory_reads(&constants)
-            }
-            _ => Vec::new(),
-        }
-    }
-
-    fn directory_writes(&self, work: &Work) -> Vec<vcs_mem::Span> {
-        let Some(p) = work.state.pipeline else { return Vec::new() };
-        match self.objects.pipeline(p) {
-            Ok(HostPipeline { root: Some((_, binding)), .. }) if binding.stores_by_address => self.objects.directory_writes(),
-            _ => Vec::new(),
-        }
-    }
-
-    fn declared(&self, spans: &[vcs_mem::Span]) {
-        self.objects.declared(spans);
-    }
-
     fn table_reads(&self, work: &Work) -> Vec<vcs_mem::Span> {
         let Some(bind) = work.bind else { return Vec::new() };
         let args: Vec<(u32, RootValue)> = work
@@ -1106,15 +1059,16 @@ impl<O: HostObjects> HostCommands<D3d12Host> for D3d12Commands<O> {
             .filter(|(_, v)| matches!(v, RootValue::Table(_)))
             .map(|(k, v)| (*k, v.clone()))
             .collect();
-        let mut spans = if args.is_empty() { Vec::new() } else { self.objects.table_spans(&args) };
+        if args.is_empty() { Vec::new() } else { self.objects.table_spans(&args) }
+    }
+
+    fn whole_heap_reads(&self, work: &Work) -> Option<Arc<Vec<vcs_mem::Span>>> {
         // Programs that pick buffers from the whole heap may read any of them.
-        if let Some(p) = work.state.pipeline
-            && let Ok(HostPipeline { root: Some((_, binding)), .. }) = self.objects.pipeline(p)
-            && binding.whole_heap
-        {
-            spans.extend(self.objects.heap_buffers());
+        let p = work.state.pipeline?;
+        match self.objects.pipeline(p) {
+            Ok(HostPipeline { root: Some((_, binding)), .. }) if binding.whole_heap => self.objects.heap_buffers(),
+            _ => None,
         }
-        spans
     }
 
     fn record(&self, host: &D3d12Host, rec: &mut D3d12Rec, work: &Work, _: &[Access], held: &mut Vec<u64>) -> Result<(), Skip> {

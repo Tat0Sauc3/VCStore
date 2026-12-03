@@ -95,9 +95,6 @@ pub fn gpu_front(ctx: Option<&FrontContext>) -> Plugged {
             desc: ctx.and_then(|c| c.desc.clone()),
             device: ctx.map(|c| c.host.device().clone()),
             mem: ctx.map(|c| Arc::clone(&c.mem)),
-            stores: ctx
-                .filter(|_| vcs_res::directory_stores_on())
-                .and_then(|c| Some(Arc::new(crate::stores::RunLearner::new(c.card.clone()?, Arc::clone(&c.mem))))),
             ..TitleObjects::default()
         };
         let e = FrontEncoder::new(D3d12Commands::new(objects));
@@ -130,8 +127,6 @@ pub struct TitleObjects {
     heap_buffers: Mutex<Option<HeapBuffers>>,
     /// `mem`, asked which parts of those buffers it maps.
     mem: Option<Arc<SharedMem>>,
-    /// Where stores through the directory go, learnt (`VCSTORE_DIRECTORY_STORES=1`).
-    stores: Option<Arc<crate::stores::RunLearner>>,
     /// The host device command signatures are made on.
     device: Option<windows::Win32::Graphics::Direct3D12::ID3D12Device>,
     /// The host's command signatures, by the title's.
@@ -188,8 +183,6 @@ pub fn binding_of(l: &vcs_res::HostLayout, memory: Option<DirectoryBinding>, str
             }
             Some(what @ vcs_res::OWN_MEMORY_DIRECTORY) => memory.map_or(ViewUse::Unsupported(what), |m| ViewUse::Ours(m.directory)),
             Some(what @ vcs_res::OWN_MEMORY_FAULTS) => memory.map_or(ViewUse::Unsupported(what), |m| ViewUse::Ours(m.faults)),
-            Some(what @ vcs_res::OWN_MEMORY_WRITTEN) => memory.map_or(ViewUse::Unsupported(what), |m| ViewUse::Ours(m.written)),
-            Some(what @ vcs_res::OWN_MEMORY_READ) => memory.map_or(ViewUse::Unsupported(what), |m| ViewUse::Ours(m.read)),
             Some(what @ (vcs_res::OWN_STRIDES | vcs_res::OWN_TABLE_STRIDES)) => strides.map_or(ViewUse::Unsupported(what), ViewUse::Ours),
             Some(what) => ViewUse::Unsupported(what),
         },
@@ -230,8 +223,6 @@ pub fn binding_of(l: &vcs_res::HostLayout, memory: Option<DirectoryBinding>, str
         rects: l.rects,
         mesh: l.mesh,
         whole_heap: l.stages.iter().flat_map(|s| s.srvs.iter()).any(|v| v.own == Some(vcs_res::OWN_STRIDES)),
-        stores_by_address: l.stages.iter().flat_map(|s| s.uavs.iter()).any(|v| v.own == Some(vcs_res::OWN_MEMORY_WRITTEN)),
-        reads_by_address: l.stages.iter().flat_map(|s| s.uavs.iter()).any(|v| v.own == Some(vcs_res::OWN_MEMORY_READ)),
         by_address: l.stages.iter().flat_map(|s| s.srvs.iter()).any(|v| v.own == Some(vcs_res::OWN_MEMORY_DIRECTORY)),
         name: l.name.clone(),
     }
@@ -318,33 +309,19 @@ fn heap_spans(list: &[(u64, u64)], resource_at: impl Fn(u64) -> Option<vcs_mem::
 }
 
 impl HostObjects for TitleObjects {
-    fn directory_writes(&self) -> Vec<vcs_mem::Span> {
-        self.stores.as_ref().map(|s| s.writes()).unwrap_or_default()
-    }
-
-    fn directory_reads(&self, constants: &[u32]) -> Vec<vcs_mem::Span> {
-        self.stores.as_ref().map(|s| s.reads(constants)).unwrap_or_default()
-    }
-
-    fn declared(&self, spans: &[vcs_mem::Span]) {
-        if let Some(s) = &self.stores {
-            s.declare(spans);
-        }
-    }
-
-    fn heap_buffers(&self) -> Vec<vcs_mem::Span> {
-        let Some(desc) = &self.desc else { return Vec::new() };
+    fn heap_buffers(&self) -> Option<Arc<Vec<vcs_mem::Span>>> {
+        let desc = self.desc.as_ref()?;
         let registry = &vcs_device::layer().registry;
         let (version, generation) = (desc.direct_buffers_version(), registry.generation());
-        let Some(mem) = &self.mem else { return Vec::new() };
+        let mem = self.mem.as_ref()?;
         let mut cached = self.heap_buffers.lock().unwrap_or_else(PoisonError::into_inner);
-        // `mem`'s mappings move apart from the heap and the registry: the spans kept are
-        // asked again, under one hold of `mem`, and made again if one is no longer mapped.
+        // Kept until the heap's buffer views or the registry's resources change. Not asked
+        // of `mem` again at each use (that held its lock against the submitting thread for
+        // every such work): a part it unmaps meanwhile is cut out by the bridge.
         if let Some((v, g, spans)) = cached.as_ref()
             && (*v, *g) == (version, generation)
-            && mem.with(|m| spans.iter().all(|&s| m.maps(s) == Some(true)))
         {
-            return spans.to_vec();
+            return Some(Arc::clone(spans));
         }
         let (version, list) = desc.direct_buffers();
         // One hold of `mem` for every question.
@@ -360,7 +337,7 @@ impl HostObjects for TitleObjects {
             )
         }));
         *cached = Some((version, generation, Arc::clone(&spans)));
-        spans.to_vec()
+        Some(spans)
     }
 
     fn buffer_at(&self, at: u64) -> Option<vcs_mem::Span> {

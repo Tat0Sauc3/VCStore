@@ -85,21 +85,17 @@ pub trait HostCommands<H: Host>: Send + Sync + 'static {
         Vec::new()
     }
 
+    /// The title memory every buffer view of the view heap shows, if `work`'s programs pick
+    /// buffers from the whole heap (shared: the same for every such work until the heap
+    /// changes). Default: none.
+    fn whole_heap_reads(&self, _work: &Work) -> Option<Arc<Vec<vcs_mem::Span>>> {
+        None
+    }
+
     /// Title memory `work` may write that its words do not name: the buffers of the
     /// descriptor-table entries its programs write through. They are unnamed writes
     /// (landed in full). Default: none.
     fn table_writes(&self, _work: &Work) -> Vec<vcs_mem::Span> {
-        Vec::new()
-    }
-
-    /// A recorded work declared it may write `spans` (its named and unnamed writes).
-    /// Default: nothing.
-    fn declared(&self, _spans: &[vcs_mem::Span]) {}
-
-    /// Title memory `work`'s programs were seen to store to through the directory of
-    /// title memory by address (learnt, not named): read and written unnamed, so `mem`
-    /// lands it by its difference. Default: none.
-    fn directory_writes(&self, _work: &Work) -> Vec<vcs_mem::Span> {
         Vec::new()
     }
 
@@ -109,13 +105,6 @@ pub trait HostCommands<H: Host>: Send + Sync + 'static {
     /// none.
     fn kept_on_card(&self, _work: &Work) -> (Vec<u64>, u64) {
         (Vec::new(), 0)
-    }
-
-    /// Title memory `work`'s programs may load through the directory of title memory by
-    /// address (learnt, or named by its root constants): read, so it is on the card.
-    /// Default: none.
-    fn directory_reads(&self, _work: &Work) -> Vec<vcs_mem::Span> {
-        Vec::new()
     }
 
     /// Records the composition of `planes` into the presenter's output. Default:
@@ -327,6 +316,14 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
         // name, and the buffers its descriptor tables hold views of.
         memory.reads.extend_from_slice(&w.memory.reads);
         memory.reads.extend(self.commands.table_reads(&w));
+        // Every buffer view of the heap, once a segment: many works of a segment pick from
+        // the whole heap, and each added the same thousands of spans for `mem` to sort.
+        if !memory.heap_read
+            && let Some(spans) = self.commands.whole_heap_reads(&w)
+        {
+            memory.reads.extend_from_slice(&spans);
+            memory.heap_read = true;
+        }
         let traced = vcs_mem::traced::on()
             && (vcs_mem::traced::hits_any(&w.memory.writes)
                 || vcs_mem::traced::hits_any(&w.memory.unnamed));
@@ -341,9 +338,6 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
         match recorded {
             Ok(()) => {
                 self.stats.recorded(&w.op);
-                // What it may load by address, learnt: only for a work that runs (a skipped
-                // one reads nothing, and declaring guesses changes how `mem` treats them).
-                memory.reads.extend(self.commands.directory_reads(&w));
                 memory.writes.extend_from_slice(&w.memory.writes);
                 // The writes over root read-write views of a program that reaches memory by
                 // address stay on the card, but for its size outputs ([`KEPT_ON_CARD`]).
@@ -360,13 +354,7 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
                     );
                 }
                 memory.reads.extend_from_slice(&written);
-                self.commands.declared(&w.memory.writes);
-                self.commands.declared(&w.memory.unnamed);
-                self.commands.declared(&written);
                 memory.unnamed.extend(written);
-                let learnt = self.commands.directory_writes(&w);
-                memory.reads.extend_from_slice(&learnt);
-                memory.unnamed.extend(learnt);
             }
             Err(skip)
                 if traced
@@ -401,6 +389,7 @@ impl<H: Host, C: HostCommands<H>> Encoder<H> for FrontEncoder<C> {
             unnamed: w.memory.unnamed,
             tables: Vec::new(),
             queue: None,
+            heap_read: false,
         })
     }
 
