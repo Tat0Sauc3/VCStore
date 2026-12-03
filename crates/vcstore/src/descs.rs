@@ -765,6 +765,9 @@ impl DescRun {
         let took = start.elapsed();
         inner.busy += took;
         inner.times.add(&split, moved, took);
+        for v in vcs_desc::census::take_new() {
+            tracing::info!("desc: view census (VCSTORE_VIEW_CENSUS): {v}");
+        }
         for r in vcs_desc::d3d12::new_refusals() {
             tracing::warn!("desc: a host view D3D12 would refuse is not made (its slot reads null; the first of its reason): {r}");
         }

@@ -944,3 +944,24 @@ fn strides_and_direct_buffers_follow_the_slots() {
     let Ok(Bound::Ring(at)) = w.table(20, &[Usage::SrvRaw], 1) else { panic!("a ring table") };
     assert_eq!(w.heap.strides_mut().get(at), 16);
 }
+
+/// A view the host does not make goes to the census (#79, `VCSTORE_VIEW_CENSUS`), from a
+/// direct slot and from a table entry. Other tests refuse views too, at the same time,
+/// so only growth is checked.
+#[test]
+fn views_not_made_go_to_the_census_from_direct_slots_and_tables() {
+    crate::census::force_on();
+    let count = || crate::census::counts().iter().find(|c| c.0 == "refused by the test").map_or(0, |c| c.1);
+    let before = count();
+    let mut w = world(24, 32);
+    w.host.refuse_address = Some(0x7000);
+    w.put(1, buffer(0x7000));
+    w.check();
+    let direct = count();
+    assert!(direct > before, "a direct slot");
+    w.put(20, image(0x7000));
+    w.check();
+    let checked = count();
+    let _ = w.table(20, &[Usage::Srv], 1);
+    assert!(count() > checked, "a table entry");
+}
