@@ -347,4 +347,17 @@ mod tests {
         assert_eq!(parse("15 3 3 3 0 1 1 0 0 41400000 7"), None);
         assert_eq!(parse(""), None);
     }
+
+    /// Installing the host primes the list before anything else has a static
+    /// sampler. Not primed, `primed_places` answered `None` for every pipeline
+    /// with static samplers, and none of them went into the library: they were
+    /// compiled again in every run. Needs a device (`VCSTORE_TEST_DEVICE=warp`).
+    #[test]
+    fn installing_the_host_primes_the_samplers() {
+        if crate::host::host().is_none() {
+            return;
+        }
+        assert!(PRIMED.get().is_some(), "the host was installed without priming the samplers");
+        assert_eq!(primed_places(&[]), Some(Vec::new()), "a pipeline whose samplers were all primed may go into the library");
+    }
 }
