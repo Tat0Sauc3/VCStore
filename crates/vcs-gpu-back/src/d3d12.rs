@@ -2057,7 +2057,14 @@ pub fn title_texture(
         Layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
         ..Default::default()
     };
-    let tries = d.host_flag_tries();
+    // Unordered access the title did not ask for is tried only where the card takes the
+    // format for it, so a render target of another format is not first refused.
+    let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32;
+    let tries: Vec<u32> = d
+        .host_flag_tries()
+        .into_iter()
+        .filter(|f| f & uav == 0 || d.asks_unordered_access() || typed_uav(device, desc.Format.0 as u32))
+        .collect();
     let mut refused = None;
     // The console views a texture in any format of its size; the host, where it can, is
     // told so at creation (otherwise views stay within the format's family).
@@ -2118,7 +2125,7 @@ pub fn title_texture(
         };
         match (made, out) {
             (Ok(()), Some(r)) => {
-                if i > 0 {
+                if i > 0 && (tries[0] & !flags & d.flags) != 0 {
                     // Work that uses it the way the host refused finds no such use and
                     // is skipped (its views check the copy's flags).
                     tracing::warn!(format = d.format, wanted = tries[0], made = flags, "a title texture's host copy without a use the host refused for its format");

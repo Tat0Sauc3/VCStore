@@ -996,6 +996,27 @@ fn device_fills_tiny_textures_and_their_mips() {
     assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
 }
 
+/// #79: a render target the title made without unordered access is made with it where
+/// the card takes the format for it (`R32_FLOAT`), since the console's compute programs
+/// write such targets; a format the card does not write that way (sRGB) is made a render
+/// target alone, with no refused creation first.
+#[test]
+fn device_render_targets_take_unordered_access_where_the_format_allows() {
+    use crate::resources::{TitleResourceDesc, TitleResources};
+    let Some(device) = device() else { return };
+    let host = D3d12Host::new(&device, false).expect("host");
+    for (id, format, writable) in [(1u32, 41u32, true), (2, 29, false)] {
+        let d = TitleResourceDesc { dimension: 3, width: 64, height: 64, depth_or_array_size: 1, mip_levels: 1, format, sample_count: 1, flags: 0x1, layout: 0, address: 0 };
+        host.created(ResourceId(id), &d).expect("made");
+        let r = host.resource(ResourceId(id)).expect("registered");
+        // SAFETY: a resource of ours.
+        let flags = unsafe { r.GetDesc() }.Flags;
+        assert_ne!(flags.0 & D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0, 0, "format {format}");
+        assert_eq!(flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 != 0, writable, "format {format}");
+    }
+    assert!(host.debug_errors().is_empty(), "{:#?}", host.debug_errors());
+}
+
 /// A copy of a texture the card only reads is made writable where its format allows (a
 /// shader may write it through a view the title made for that), and a copy the card
 /// writes is no longer filled again from title memory.

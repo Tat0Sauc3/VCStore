@@ -99,14 +99,28 @@ impl TitleResourceDesc {
     /// unordered access (or drawn to as colour); the host takes a depth-stencil texture
     /// only alone (and "no shader resource" only with it), so a depth buffer's copy is a
     /// depth buffer: work that names it otherwise finds no such use and is skipped.
+    ///
+    /// A render target is also made for unordered access, asked or not: on the console
+    /// a compute program writes any texture through a view the title makes for it, and
+    /// titles do so to render targets made without the flag (#79). Where the host
+    /// refuses the format that use, the copy is made without it ([`Self::host_flag_tries`]).
     #[must_use]
     pub const fn host_flags(&self) -> u32 {
         let f = self.flags & HOST_FLAGS;
         if f & DEPTH_STENCIL != 0 {
             f & !(RENDER_TARGET | UNORDERED_ACCESS)
+        } else if f & RENDER_TARGET != 0 {
+            (f | UNORDERED_ACCESS) & !DENY_SHADER_RESOURCE
         } else {
             f & !DENY_SHADER_RESOURCE
         }
+    }
+
+    /// Whether the title asked for unordered access itself (not only given it by
+    /// [`Self::host_flags`]).
+    #[must_use]
+    pub const fn asks_unordered_access(&self) -> bool {
+        self.flags & UNORDERED_ACCESS != 0
     }
 
     /// The flags to try, in order, when the host refuses the full set for the format
@@ -189,7 +203,7 @@ mod tests {
             ..tex(UNORDERED_ACCESS)
         };
         assert!(!buffer.host_made(), "buffers live in mem's card copy");
-        assert_eq!(tex(0x2_0001).host_flags(), RENDER_TARGET, "console-only flags dropped");
+        assert_eq!(tex(0x2_0001).host_flags(), RENDER_TARGET | UNORDERED_ACCESS, "console-only flags dropped");
     }
 
     /// The host refuses a depth-stencil texture that is also a render target or written
@@ -200,14 +214,27 @@ mod tests {
         assert!(depth_uav.host_made());
         assert_eq!(depth_uav.host_flags(), DEPTH_STENCIL);
         assert_eq!(tex(DEPTH_STENCIL | DENY_SHADER_RESOURCE).host_flags(), DEPTH_STENCIL | DENY_SHADER_RESOURCE);
-        assert_eq!(tex(RENDER_TARGET | DENY_SHADER_RESOURCE).host_flags(), RENDER_TARGET, "only with depth");
+        assert_eq!(tex(RENDER_TARGET | DENY_SHADER_RESOURCE).host_flags(), RENDER_TARGET | UNORDERED_ACCESS, "only with depth");
         assert_eq!(depth_uav.host_flag_tries(), [DEPTH_STENCIL]);
         assert_eq!(
             tex(0x30_0000 | RENDER_TARGET | UNORDERED_ACCESS).host_flag_tries(),
             [RENDER_TARGET | UNORDERED_ACCESS, RENDER_TARGET],
         );
         assert_eq!(tex(UNORDERED_ACCESS).host_flag_tries(), [UNORDERED_ACCESS]);
-        assert_eq!(tex(RENDER_TARGET).host_flag_tries(), [RENDER_TARGET]);
+    }
+
+    /// #79: the console's compute programs write render targets the title made without
+    /// unordered access; the host's copy takes that use too (without it where the host
+    /// refuses the format it), so those writes are not dropped. A depth buffer stays
+    /// alone and a read-only texture is not made here.
+    #[test]
+    fn a_render_target_is_also_made_for_unordered_access() {
+        assert_eq!(tex(RENDER_TARGET).host_flags(), RENDER_TARGET | UNORDERED_ACCESS);
+        assert_eq!(tex(RENDER_TARGET).host_flag_tries(), [RENDER_TARGET | UNORDERED_ACCESS, RENDER_TARGET]);
+        assert!(!tex(RENDER_TARGET).asks_unordered_access(), "given by the host, not asked");
+        assert!(tex(RENDER_TARGET | UNORDERED_ACCESS).asks_unordered_access());
+        assert_eq!(tex(DEPTH_STENCIL).host_flags(), DEPTH_STENCIL);
+        assert_eq!(tex(0).host_flags(), 0);
     }
 
     #[test]
