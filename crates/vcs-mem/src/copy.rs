@@ -700,6 +700,10 @@ impl<T: TitleMemory, C: CardMemory> Mem for AlwaysCopy<T, C> {
     fn counters(&self) -> ClassCounters {
         self.book.counters()
     }
+
+    fn census(&self) -> Option<crate::census::Census> {
+        Some(crate::census::take(&self.book, self.space()))
+    }
 }
 
 /// The oracle on the fake card, as tests and the replay use it.

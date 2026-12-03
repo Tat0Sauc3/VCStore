@@ -409,6 +409,9 @@ impl FrameThread {
             .name("vcstore-frames".into())
             .spawn(move || {
                 let mut said = Instant::now();
+                let census_every = census_every();
+                let mut census_said = Instant::now();
+                let mut census_before = vcs_mem::census::Census::default();
                 let mut pushes = 0u64;
                 let mut machine = MachineLine::default();
                 while !s.load(Ordering::Acquire) {
@@ -504,6 +507,16 @@ impl FrameThread {
                         // The longest hold of mem's lock in the last 5 s, and where.
                         let (held, longest, at) = vcs_mem::shared::holds::take();
                         tracing::info!(held_ms = held.as_millis(), longest_ms = longest.as_millis(), at = ?at.map(|l| format!("{}:{}", l.file(), l.line())), "mem's lock in the last 5 s");
+                        // The class census (`VCSTORE_MEM_CENSUS`): taken under mem's lock,
+                        // so its time shows in the next lock line.
+                        if census_every.is_some_and(|every| census_said.elapsed() >= every) {
+                            census_said = Instant::now();
+                            let started = Instant::now();
+                            if let Some(c) = mem.with(|m| m.census()) {
+                                tracing::info!(took_ms = started.elapsed().as_millis(), "mem census: {}", c.line(&census_before));
+                                census_before = c;
+                            }
+                        }
                         // Landings (card bytes into title memory, under mem's lock): runs,
                         // pages and bytes written, the system calls they took, and their
                         // time (#152: runs are written with plain stores).
@@ -690,6 +703,15 @@ fn choose_console(series_s: bool) {
     vcs_res::console::set(res);
 }
 
+/// `VCSTORE_MEM_CENSUS=N` (a diagnostic, off by default, #159): every N seconds (at the
+/// next 5 s line), and at the end of the run, the class census of `mem`
+/// (`vcs_mem::census`): bytes, aliases and stable bytes per class, and what was counted
+/// under each since the last census. Walks every class record under mem's lock.
+fn census_every() -> Option<Duration> {
+    let secs: u64 = std::env::var("VCSTORE_MEM_CENSUS").ok()?.parse().ok()?;
+    (secs > 0).then(|| Duration::from_secs(secs))
+}
+
 /// What [`log_at_end`] reads: `mem` and the command front of the run.
 static AT_END: std::sync::OnceLock<(Arc<SharedMem>, Arc<StreamFront>)> = std::sync::OnceLock::new();
 
@@ -697,6 +719,11 @@ static AT_END: std::sync::OnceLock<(Arc<SharedMem>, Arc<StreamFront>)> = std::sy
 fn log_at_end() {
     if let Some((mem, front)) = AT_END.get() {
         tracing::info!(mem = ?mem.counters(), front = ?front.counters(), "at the end");
+        if census_every().is_some()
+            && let Some(c) = mem.with(|m| m.census())
+        {
+            tracing::info!("mem census at the end (whole run): {}", c.line(&vcs_mem::census::Census::default()));
+        }
     }
 }
 

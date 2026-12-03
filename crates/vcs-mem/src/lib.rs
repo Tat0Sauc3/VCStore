@@ -100,6 +100,7 @@
 //!   fences come with the graph.
 
 pub mod card;
+pub mod census;
 pub mod class;
 pub mod classed;
 pub mod copy;

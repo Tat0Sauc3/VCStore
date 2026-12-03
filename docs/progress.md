@@ -193,6 +193,32 @@ answers for the rest of the check. Two A/B pairs on an RTX 4090, heavy scene, wi
 average, faster in both pairs); no crash, no device loss. The batch is the default;
 its switch is gone. The `desc` line counts it (`batch: ...`, check time `ask`).
 
+### The class census (2026-12-03, #159)
+
+`VCSTORE_MEM_CENSUS=30` logs, every 30 s and at the end, each class's bytes, how many of
+them the title shows at more than one address, how many kept their class for 1,000
+submissions, and what `mem` counted under each since the last line. Two 300 s opening
+boots on the RTX 3090 Ti / i9-12900KS with A pressed at 20 s, and one without the census.
+Ends of run, in MiB:
+
+| Class | Bytes | Aliased | Stable (one address) | Faults | Copied in | Watched |
+|---|---|---|---|---|---|---|
+| S | 10,915 / 11,020 | 3,391 / 2,771 | 10,865 (7,509) / 10,981 (8,233) | 103,544 / 104,612 | 61,464 / 65,100 | 118,843 / 121,329 |
+| Interpreted | 459 / 458 | 148 / 148 | 459 (311) / 458 (311) | 53,430 / 40,891 | 4,476 / 3,656 | 32,418 / 32,171 |
+| C→G cold | 542 / 435 | 208 / 179 | 525 (322) / 427 (252) | 10,218 / 10,477 | 296 / 300 | 3,738 / 3,617 |
+| C→G hot | 35 / 32 | 27 / 24 | 34 (8) / 31 (8) | 0 / 0 | 385 / 302 | 101 / 91 |
+| G | 37 / 42 | 37 / 42 | 37 (0) / 37 (0) | 0 / 0 | 6,691 / 6,925 | 0 / 0 |
+
+- Runs `20261203-181550` and `20261203-182115` (census), `20261203-182634` (off):
+  4.2 / 0.3 / 0.2, 3.8 / 0.3 / 0.2 and 3.9 / 0.2 / 0.2 fps (average, 1 % and 0.1 %
+  lows). A census takes 10–28 ms under `mem`'s lock (one each of 70 and 109 ms).
+- An upload heap (#160) could take at most 330 / 260 MiB: stable C→G bytes at one
+  address. `mem` does not see the CPU read C→G memory, so this is a ceiling.
+- Card pools (#166) could take 37 MiB, all of it shown at two addresses or more.
+- Almost all of the title's memory (about 10.7 GiB of 11.7 GiB) is S, stable, and watched
+  again and again: 117 GiB watched and 62 GiB copied in over 300 s. Moving S to a class
+  that is not watched is worth more than either fast class.
+
 ## Boot history
 
 Each boot of a title stopped somewhere; the PR that fixed it is named.

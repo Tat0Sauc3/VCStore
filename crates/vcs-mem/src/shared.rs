@@ -508,6 +508,9 @@ impl Mem for SharedHandle {
     fn counters(&self) -> ClassCounters {
         self.0.with(|m| m.counters())
     }
+    fn census(&self) -> Option<crate::census::Census> {
+        self.0.with(|m| m.census())
+    }
     fn fault(&mut self, at: Addr, write: bool) -> Result<bool, MemError> {
         self.0.with(|m| m.fault(at, write))
     }

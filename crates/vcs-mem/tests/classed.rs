@@ -235,6 +235,20 @@ fn cold_textures_on_aliased_pages_are_copied_once() {
 }
 
 #[test]
+fn the_census_sees_a_cold_texture_shown_at_three_addresses() {
+    let mut sc = Script::default();
+    let [a, ..] = aliased_texture(&mut sc);
+    sc.push(Event::CpuWrite(a));
+    sc.use_(&[a], &[]);
+    let (_, m, _) = run(&sc, QUIET, false);
+    let shared = vcs_mem::SharedMem::new(Box::new(m));
+    let census = shared.with(|m| m.census()).expect("ClassMem keeps a census");
+    let cold = census.of(Class::ColdCtoG);
+    assert_eq!((cold.bytes, cold.aliased), (4 * P, 4 * P), "{census:?}");
+    assert_eq!(census.upload_heap(), 0, "aliased, and not yet stable");
+}
+
+#[test]
 fn a_write_through_any_alias_of_a_cold_block_faults_reopens_and_reclassifies() {
     let mut sc = Script::default();
     let [a, b, _] = aliased_texture(&mut sc);

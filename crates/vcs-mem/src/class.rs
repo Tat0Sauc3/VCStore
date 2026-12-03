@@ -282,6 +282,13 @@ impl ClassBook {
         self.refused
     }
 
+    /// Every record, piece by piece, in no particular order of backing.
+    pub fn all(&self) -> impl Iterator<Item = (PhysSpan, Record)> + '_ {
+        self.records
+            .iter()
+            .flat_map(|(b, m)| m.pieces().map(move |(s, r)| (PhysSpan::new(*b, s), *r)))
+    }
+
     /// The records over `phys`, clipped; gaps have none.
     #[must_use]
     pub fn records(&self, phys: PhysSpan) -> Vec<(PhysSpan, Record)> {

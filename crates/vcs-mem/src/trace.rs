@@ -1083,6 +1083,10 @@ impl<M: Mem, W: Write> Mem for Recorder<M, W> {
         self.inner.counters()
     }
 
+    fn census(&self) -> Option<crate::census::Census> {
+        self.inner.census()
+    }
+
     /// Not traced: a fault is the OS telling `mem` of a write the trace already has as a
     /// CPU access.
     fn fault(&mut self, at: Addr, write: bool) -> Result<bool, MemError> {
