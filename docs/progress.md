@@ -135,6 +135,12 @@ opening sequence to 155 s, A pressed at 20 s (run `20261203-102749`):
 - Also: a format outside the texture's family 480, unordered access in a format the card
   does not take 51, mips past the texture's 4.
 
+Then render targets the title made without unordered access are made with it where the
+card takes the format so (compute programs write them on the console). In a boot after
+(run `20261203-115133`), no render-target format is left among the refused unordered
+accesses. The ones left are depth buffers, block-compressed textures and an sRGB one,
+which the host never writes that way.
+
 ## Boot history
 
 Each boot of a title stopped somewhere; the PR that fixed it is named.
