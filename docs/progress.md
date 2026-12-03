@@ -93,6 +93,13 @@ Repeated boots of the same startup, with the same adapter and translation settin
   warm run averaged 20.3 FPS (1% low 0.7, 0.1% low 0.1); these unequal-duration runs are not
   an FPS A/B comparison. The no-input runs stopped at an interactive prompt; a scripted
   pad-A press at T+56.4 showed intro frames, but no world scene was reached within 180 s.
+- The static samplers were never primed (`samplers::prime` had no caller), so no pipeline
+  with static samplers went into the library. Primed when the host is installed (RTX 3090 Ti,
+  opening sequence to about 150 s, A pressed at 20 s): the first boot made 1,699 pipelines and
+  loaded 95 (every name with static samplers was new); the next boot made 6 and loaded 1,797
+  (runs `20261203-100744`, `-101026`). The two boots before the change, same opening, made
+  1,104 and 1,096 and loaded 681 and 691 (`20261203-092953`, `-093149`). The library grew from
+  27 MB to 214 MB.
 
 ## Boot history
 
