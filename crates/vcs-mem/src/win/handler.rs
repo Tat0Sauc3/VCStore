@@ -30,7 +30,7 @@ use windows_sys::Win32::System::Diagnostics::Debug::{
 };
 
 use super::gap::{self, Seen};
-use super::guards::{Access, allows, protect, protection_now};
+use super::guards::{Access, allows, changes, protect, protection_now};
 use super::table::{self, Entry};
 use crate::PAGE_64K;
 use crate::guard::OS_PAGE;
@@ -155,16 +155,38 @@ fn note_then_open(note: impl FnOnce() -> bool, open: impl FnOnce()) -> bool {
     noted
 }
 
-/// What a guard of ours says of a fault at `at`: whether it was ours and is answered.
-fn guard_fault(at: u64, access: Access) -> bool {
+/// What the table said of a fault ([`guard_fault`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Guarded {
+    /// A guard of ours, answered (`read_only`: a read-only one opened for a write).
+    Answered { read_only: bool },
+    /// A guard of ours that does not answer this access and never will: the title's own
+    /// protection refuses it, or this thread holds the core a no-access guard needs.
+    Declined,
+    /// A guard of ours that did not answer though the title's protection allows the
+    /// access: the OS may be closing the page for a change of guards under way (a
+    /// no-access guard turned read-only: the table first, the OS after), or the core
+    /// did not answer. Ours only if a change was under way.
+    Unsettled,
+    /// No guard of ours on the page.
+    Unguarded,
+}
+
+/// What a guard of ours says of a fault at `at`.
+fn guard_fault(at: u64, access: Access) -> Guarded {
     let page = at & !(OS_PAGE - 1);
     loop {
         match table::get(page) {
-            Entry::Free | Entry::Open(_) => return false,
+            Entry::Free | Entry::Open(_) => return Guarded::Unguarded,
             Entry::Opening(_) => std::thread::yield_now(),
             Entry::ReadOnly { own, head } => {
-                if access != Access::Write || !allows(own, Access::Write) {
-                    return false;
+                if !allows(own, access) {
+                    return Guarded::Declined;
+                }
+                // A read or an execute the guard allows: the OS is closing the page more
+                // than the guard does, for a change under way.
+                if access != Access::Write {
+                    return Guarded::Unsettled;
                 }
                 if !table::replace(page, Entry::ReadOnly { own, head }, Entry::Opening(own)) {
                     continue;
@@ -182,13 +204,14 @@ fn guard_fault(at: u64, access: Access) -> bool {
                 {
                     sink.fault_now(at, true);
                 }
-                return true;
+                return Guarded::Answered { read_only: true };
             }
             Entry::NoAccess(own) => {
                 if !allows(own, access) || held_here() {
-                    return false;
+                    return Guarded::Declined;
                 }
-                return SINK.get().is_some_and(|sink| sink.fault_now(at, access == Access::Write));
+                let answered = SINK.get().is_some_and(|sink| sink.fault_now(at, access == Access::Write));
+                return if answered { Guarded::Answered { read_only: false } } else { Guarded::Unsettled };
             }
         }
     }
@@ -231,7 +254,7 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
             counted(0);
             return CONTINUE_EXECUTION;
         }
-        answer = respond(at as u64, access, &mut || {});
+        answer = respond(at as u64, access, &mut |_| {});
         if answer != Answer::NotOurs || gap::opened() == opened {
             break;
         }
@@ -266,6 +289,17 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
 }
 
+/// The look [`respond`] is about to take (tests make the core's changes there).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Look {
+    /// The guard's look at the table.
+    Table,
+    /// The OS's protection.
+    Os,
+    /// The table again.
+    TableAgain,
+}
+
 /// What came of an access violation ([`respond`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Answer {
@@ -277,34 +311,72 @@ enum Answer {
     NotOurs,
 }
 
+/// How long a fault waits for the changes of guards under way to end before it is passed
+/// on all the same. A change takes microseconds; one that does not end (its thread
+/// suspended or ended inside it) must not hang every fault of the title's own.
+const CHANGES_WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Whether a fault was passed on after [`CHANGES_WAIT`] (said once).
+static WAIT_SAID: AtomicBool = AtomicBool::new(false);
+
 /// Looks at the table and the OS until they agree on what the fault at `at` was.
 ///
 /// The fault was taken while the page closed the access. Between it and our looks, the
 /// core may open the page and close it again (a block's guard lifted, then put back,
-/// within microseconds): the table can say "open" at the first look and the OS
-/// "read-only" at the next, with our guard back on. That is no fault of the title's: the
-/// table is read again and a guard found there now is answered as any other. Only a page
-/// that the table leaves unguarded and the OS still closes is passed on. `between`
-/// runs between the looks (tests put the core's changes there).
-fn respond(at: u64, access: Access, between: &mut dyn FnMut()) -> Answer {
+/// within microseconds), or close it and open it again: the table can say "open" at the
+/// guard's look and the OS "read-only" at the next, with our guard back on, or "open"
+/// again at the last look with the OS read-only between. That is no fault of the
+/// title's. The looks are taken again while a guard of ours appeared at the last one, or
+/// a change of guards was under way or began during them ([`changes`]; never one of this
+/// thread's own); a thread that keeps losing the race yields to the core, for up to
+/// [`CHANGES_WAIT`]. Passed on: a guard whose own protection refuses the access (or a
+/// no-access guard on a thread holding the core), or a page unguarded or unanswered by
+/// its guard, closed by the OS, seen with no change of ours under way.
+/// `between` runs before each look (tests put the core's changes there).
+fn respond(at: u64, access: Access, between: &mut dyn FnMut(Look)) -> Answer {
     let page = at & !(OS_PAGE - 1);
-    // Each round follows one change of the core's; a handful is plenty.
-    for _ in 0..8 {
-        let before = table::get(page);
-        if guard_fault(at, access) {
-            return Answer::Guard { read_only: matches!(before, Entry::ReadOnly { .. }) };
+    let mut round = 0u32;
+    let mut waiting_since = None;
+    loop {
+        let quiet = changes::seen(page);
+        between(Look::Table);
+        let seen = guard_fault(at, access);
+        if let Guarded::Answered { read_only } = seen {
+            return Answer::Guard { read_only };
         }
-        between();
+        between(Look::Os);
         if protection_now(at).is_some_and(|p| allows(p, access)) {
             return Answer::Again;
         }
-        // Looked at again only if a guard of ours is there now that was not at the look.
+        between(Look::TableAgain);
         let now = table::get(page);
-        if now == before || !matches!(now, Entry::ReadOnly { .. } | Entry::NoAccess(_) | Entry::Opening(_)) {
-            return Answer::NotOurs;
+        let settled = changes::mine() || changes::quiet_since(page, quiet);
+        match seen {
+            Guarded::Declined => return Answer::NotOurs,
+            Guarded::Unsettled if settled => return Answer::NotOurs,
+            Guarded::Unguarded
+                if settled && !matches!(now, Entry::ReadOnly { .. } | Entry::NoAccess(_) | Entry::Opening(_)) =>
+            {
+                return Answer::NotOurs;
+            }
+            _ => {}
+        }
+        round += 1;
+        if round >= 8 {
+            let since = *waiting_since.get_or_insert_with(std::time::Instant::now);
+            if since.elapsed() >= CHANGES_WAIT {
+                if !WAIT_SAID.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        at = format_args!("{at:#x}"),
+                        ?access,
+                        "a fault waited {CHANGES_WAIT:?} for changes of guards to end; passed on"
+                    );
+                }
+                return Answer::NotOurs;
+            }
+            std::thread::yield_now();
         }
     }
-    Answer::NotOurs
 }
 
 #[cfg(test)]
@@ -328,7 +400,7 @@ mod tests {
             VirtualFree,
         };
 
-        use super::{Access, Answer, OS_PAGE, protect, protection_now, respond, table, Entry};
+        use super::{Access, Answer, Entry, Look, OS_PAGE, protect, protection_now, respond, table};
 
         // Not while the test of the process-wide sink runs: an answered fault goes to it.
         let _one = crate::win::tests::faulting();
@@ -339,7 +411,10 @@ mod tests {
         assert_ne!(page, 0);
         // The guard lifted: open on both sides.
         table::set(page, Entry::Open(PAGE_READWRITE));
-        let mut put_back = || {
+        let mut put_back = |look| {
+            if look != Look::Os {
+                return;
+            }
             table::set(page, Entry::ReadOnly { own: PAGE_READWRITE, head: false });
             protect(page, OS_PAGE, PAGE_READONLY);
         };
@@ -350,9 +425,285 @@ mod tests {
         // A page the table leaves unguarded and the OS closes is still the title's own.
         table::set(page, Entry::Free);
         protect(page, OS_PAGE, PAGE_READONLY);
-        assert_eq!(respond(page, Access::Write, &mut || {}), Answer::NotOurs);
+        assert_eq!(respond(page, Access::Write, &mut |_| {}), Answer::NotOurs);
         // SAFETY: ours, from above.
         unsafe { VirtualFree(page as *mut c_void, 0, MEM_RELEASE) };
+    }
+
+    /// A write faults on a read-only guard, and the core lifts the guard and puts it back
+    /// around each of the handler's looks, for more rounds than the handler once allowed
+    /// itself: the guard lifted as the handler looks at the table (the table says open,
+    /// the OS read-write), put back before it asks the OS (read-only on both sides). The
+    /// handler before compared the table with a look taken before its guard's look, saw
+    /// the same read-only entry at both ends of a round and passed the fault on (the title
+    /// died, 1 run in 20 of the guards' writer test); and after 8 rounds it passed it on
+    /// whatever the table said. A guard of ours found after a look that saw none is
+    /// always looked at again; the fault is answered once the core stops.
+    #[test]
+    fn a_guard_lifted_and_put_back_around_every_look_is_still_answered() {
+        use std::ffi::c_void;
+
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree,
+        };
+
+        use super::{Access, Answer, Entry, Look, OS_PAGE, protect, protection_now, respond, table};
+
+        // Not while the test of the process-wide sink runs: an answered fault goes to it.
+        let _one = crate::win::tests::faulting();
+        // SAFETY: a fresh page of our own, freed at the end.
+        let page = unsafe {
+            VirtualAlloc(std::ptr::null(), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } as u64;
+        assert_ne!(page, 0);
+        let ro = Entry::ReadOnly { own: PAGE_READWRITE, head: false };
+        // Guarded on both sides when the write faults.
+        table::set(page, ro);
+        protect(page, OS_PAGE, PAGE_READONLY);
+        let mut rounds = 0;
+        let mut core = |look| {
+            if rounds >= 20 {
+                return;
+            }
+            match look {
+                // Lifted: the OS first, then the table.
+                Look::Table => {
+                    protect(page, OS_PAGE, PAGE_READWRITE);
+                    table::set(page, Entry::Open(PAGE_READWRITE));
+                }
+                // Put back: the table first, then the OS.
+                Look::Os => {
+                    table::set(page, ro);
+                    protect(page, OS_PAGE, PAGE_READONLY);
+                    rounds += 1;
+                }
+                Look::TableAgain => {}
+            }
+        };
+        let answer = respond(page + 0x40, Access::Write, &mut core);
+        assert_eq!(answer, Answer::Guard { read_only: true }, "answered, not passed on");
+        assert_eq!(rounds, 20);
+        assert_eq!(table::get(page), Entry::Open(PAGE_READWRITE));
+        assert_eq!(protection_now(page), Some(PAGE_READWRITE), "the write can go on");
+        // A read-only guard over a page the title made read-only itself: the title's own
+        // fault, passed on at once (no round waits for a change).
+        table::set(page, Entry::ReadOnly { own: PAGE_READONLY, head: false });
+        protect(page, OS_PAGE, PAGE_READONLY);
+        assert_eq!(respond(page, Access::Write, &mut |_| {}), Answer::NotOurs);
+        table::set(page, Entry::Free);
+        // SAFETY: ours, from above.
+        unsafe { VirtualFree(page as *mut c_void, 0, MEM_RELEASE) };
+    }
+
+    /// The mirror: the page is open when the write's fault is looked at; the core puts the
+    /// guard on before the handler asks the OS (read-only) and lifts it before the
+    /// handler's last look at the table (open again). The table says open at both ends
+    /// and the OS said read-only between: the handler before passed the write on (the
+    /// other half of the guards' writer test's deaths). A change of guards under way
+    /// during the looks has them taken again: the page is open, the write made again.
+    #[test]
+    fn a_guard_put_on_and_lifted_between_the_handlers_looks_is_not_the_title_s_fault() {
+        use std::ffi::c_void;
+
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        use super::{Access, Answer, Entry, Look, protection_now, respond, table};
+        use crate::guard::{Guard, Guards};
+        use crate::span::Span;
+        use crate::win::guards::WinGuards;
+
+        let _one = crate::win::tests::faulting();
+        // SAFETY: a fresh page of our own, freed at the end.
+        let page = unsafe {
+            VirtualAlloc(std::ptr::null(), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } as u64;
+        assert_ne!(page, 0);
+        let span = Span::new(page, page + 0x1000);
+        let mut os = WinGuards::default();
+        // Open, its own protection known.
+        table::set(page, Entry::Open(PAGE_READWRITE));
+        let mut looks = Vec::new();
+        let mut core = |look| {
+            looks.push(look);
+            match (looks.len(), look) {
+                (2, Look::Os) => os.set_guard(span, Guard::ReadOnly),
+                (3, Look::TableAgain) => os.set_guard(span, Guard::Open),
+                _ => {}
+            }
+        };
+        let answer = respond(page + 0x40, Access::Write, &mut core);
+        assert_eq!(answer, Answer::Again, "made again, not passed on");
+        assert_eq!(looks, [Look::Table, Look::Os, Look::TableAgain, Look::Table, Look::Os]);
+        assert_eq!(protection_now(page), Some(PAGE_READWRITE));
+        os.forget(span);
+        // SAFETY: ours, from above.
+        unsafe { VirtualFree(page as *mut c_void, 0, MEM_RELEASE) };
+    }
+
+    /// A fresh page of our own, read-write.
+    fn fresh_page() -> u64 {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        // SAFETY: a fresh page of our own, freed by `free_page`.
+        let page = unsafe { VirtualAlloc(std::ptr::null(), 0x1000, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as u64;
+        assert_ne!(page, 0);
+        page
+    }
+
+    fn free_page(page: u64) {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+        super::table::set(page, super::Entry::Free);
+        // SAFETY: ours, from `fresh_page`.
+        unsafe { VirtualFree(page as *mut std::ffi::c_void, 0, MEM_RELEASE) };
+    }
+
+    /// A no-access guard turned read-only (the table first, the OS after) on another
+    /// thread, and a read faulting between: the table says read-only, which allows the
+    /// read, the OS still no-access. Before, the read-only entry declined any access but a
+    /// write and the read was passed on at once (the title died); now it waits for the
+    /// change, and the read is made again on the read-only page.
+    #[test]
+    fn a_read_between_a_no_access_guard_and_its_read_only_one_is_made_again() {
+        use std::sync::mpsc;
+
+        use super::{Access, Answer, Entry, Look, protection_now, respond, table};
+        use crate::guard::{Guard, Guards};
+        use crate::span::Span;
+        use crate::win::guards::WinGuards;
+
+        let _one = crate::win::tests::faulting();
+        let page = fresh_page();
+        let span = Span::new(page, page + 0x1000);
+        let mut os = WinGuards::default();
+        os.set_guard(span, Guard::NoAccess);
+        let (told, go) = (mpsc::channel(), mpsc::channel::<()>());
+        let core = std::thread::spawn(move || {
+            os.set_guard_between(span, Guard::ReadOnly, &mut || {
+                told.0.send(()).unwrap();
+                go.1.recv().unwrap();
+            });
+            os
+        });
+        told.1.recv().unwrap();
+        assert_eq!(table::get(page), Entry::ReadOnly { own: 0x04, head: true }, "the table told first");
+        let (mut looks, mut core) = (Vec::new(), Some(core));
+        let mut os = None;
+        let answer = respond(page + 0x10, Access::Read, &mut |look| {
+            looks.push(look);
+            if look == Look::TableAgain
+                && let Some(c) = core.take()
+            {
+                go.0.send(()).unwrap();
+                os = Some(c.join().unwrap());
+            }
+        });
+        assert_eq!(answer, Answer::Again, "made again, not passed on");
+        assert_eq!(looks, [Look::Table, Look::Os, Look::TableAgain, Look::Table, Look::Os]);
+        assert_eq!(protection_now(page), Some(0x02));
+        let mut os = os.expect("the change ended");
+        os.set_guard(span, Guard::Open);
+        os.forget(span);
+        free_page(page);
+    }
+
+    /// A change by `title_protected` under way during the looks (paused on its thread
+    /// before its entry's swap): a closed page with no guard in the table is not passed on
+    /// until that change has ended; the looks are taken again after it.
+    #[test]
+    fn a_change_by_title_protected_under_way_is_waited_for() {
+        use std::sync::mpsc;
+
+        use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE};
+
+        use super::{Access, Answer, Entry, Look, OS_PAGE, protect, respond, table};
+        use crate::win::guards::{hooks, title_protected};
+
+        let _one = crate::win::tests::faulting();
+        let page = fresh_page();
+        table::set(page, Entry::Open(PAGE_READWRITE));
+        let (paused, go) = (mpsc::channel(), mpsc::channel::<()>());
+        let title = std::thread::spawn(move || {
+            let (paused, go) = (paused.0, go.1);
+            hooks::before_swap_do(Some(Box::new(move |_| {
+                paused.send(()).unwrap();
+                go.recv().unwrap();
+            })));
+            title_protected(page, OS_PAGE);
+            hooks::before_swap_do(None);
+        });
+        paused.1.recv().unwrap();
+        // The page closed while the change is under way.
+        assert!(protect(page, OS_PAGE, PAGE_READONLY));
+        let (mut looks, mut title) = (Vec::new(), Some(title));
+        let answer = respond(page, Access::Write, &mut |look| {
+            looks.push(look);
+            if look == Look::TableAgain
+                && let Some(t) = title.take()
+            {
+                go.0.send(()).unwrap();
+                t.join().unwrap();
+            }
+        });
+        assert_eq!(answer, Answer::NotOurs, "the title's own once the change has ended");
+        // Passed on only once no change is under way: other tests' changes may add rounds.
+        assert!(looks.len() > 3, "looked at again after the change: {looks:?}");
+        free_page(page);
+    }
+
+    /// A change that never ends (its thread stopped inside it): a fault of the title's own
+    /// waits for it at most `CHANGES_WAIT`, then is passed on.
+    #[test]
+    fn a_change_that_never_ends_holds_a_fault_back_for_a_bounded_time() {
+        use std::sync::mpsc;
+
+        use windows_sys::Win32::System::Memory::PAGE_READONLY;
+
+        use super::{Access, Answer, CHANGES_WAIT, OS_PAGE, changes, protect, respond};
+
+        let _one = crate::win::tests::faulting();
+        let page = fresh_page();
+        assert!(protect(page, OS_PAGE, PAGE_READONLY));
+        let (begun, end) = (mpsc::channel(), mpsc::channel::<()>());
+        // A change over this page only: other tests' faults are not held back by it.
+        let stuck = std::thread::spawn(move || {
+            let _changing = changes::begin(crate::span::Span::new(page, page + OS_PAGE));
+            begun.0.send(()).unwrap();
+            end.1.recv().unwrap();
+        });
+        begun.1.recv().unwrap();
+        let mut looks = 0;
+        let start = std::time::Instant::now();
+        let answer = respond(page, Access::Write, &mut |_| looks += 1);
+        let waited = start.elapsed();
+        end.0.send(()).unwrap();
+        stuck.join().unwrap();
+        assert_eq!(answer, Answer::NotOurs);
+        assert!(waited >= CHANGES_WAIT, "{waited:?}");
+        assert!(looks > 3, "looked at again while the change was under way: {looks}");
+        protect(page, OS_PAGE, 0x04);
+        free_page(page);
+    }
+
+    /// A thread never waits for its own change: a fault it takes inside one is looked at
+    /// once.
+    #[test]
+    fn a_thread_never_waits_for_its_own_change() {
+        use windows_sys::Win32::System::Memory::PAGE_READONLY;
+
+        use super::{Access, Answer, OS_PAGE, changes, protect, respond};
+
+        let _one = crate::win::tests::faulting();
+        let page = fresh_page();
+        assert!(protect(page, OS_PAGE, PAGE_READONLY));
+        let changing = changes::begin(crate::span::Span::new(page, page + OS_PAGE));
+        let mut looks = 0;
+        assert_eq!(respond(page, Access::Write, &mut |_| looks += 1), Answer::NotOurs);
+        drop(changing);
+        assert_eq!(looks, 3, "one round");
+        protect(page, OS_PAGE, 0x04);
+        free_page(page);
     }
 
     /// The note is in the ring before the page is writable, taken or not.
