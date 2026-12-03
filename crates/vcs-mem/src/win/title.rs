@@ -17,6 +17,17 @@
 //! A landing's runs into a section the HLE keeps a window on ([`super::window`]) skip all
 //! of that: they are plain copies into the window, which shows the same physical bytes.
 //!
+//! The runs of a landing are written with plain stores that fail instead of faulting
+//! ([`super::safecopy`]): a page writable as it is (no guard of ours) takes all its runs
+//! with no system call, and a page opened for the landing (a read-only guard of ours, or
+//! a page the title made read-only) takes them between its one opening and its one
+//! closing, as before. Only the runs' bytes are written either way; a store that faults
+//! (the title changed or freed the page meanwhile) leaves the rest of the page's runs to
+//! the OS's copy, which fails or succeeds as it always did. Before, each run was one call
+//! of the OS's copy: a retire of a million runs of three bytes made a million system
+//! calls under `mem`'s lock (#152; measured on an RTX 4090 in a heavy scene, system calls
+//! per 5 s went from 6.6 M to 35 k and frames from 0.40 to 0.49 a second).
+//!
 //! **Known limit.** While a no-access page is open for a landing, a title thread may read
 //! it half-landed; and on write-watched memory our landings are reported as writes (one
 //! more copy to the card, never a missed one).
@@ -89,11 +100,69 @@ static OPENING_NS: AtomicU64 = AtomicU64::new(0);
 static OS_WRITES: AtomicU64 = AtomicU64::new(0);
 static WINDOW_RUNS: AtomicU64 = AtomicU64::new(0);
 static WINDOW_BYTES: AtomicU64 = AtomicU64::new(0);
+/// Pages of title memory a landing wrote runs into ([`write_page`]), runs given to
+/// [`ProcessTitle::write_runs`], runs written with plain stores ([`super::safecopy`]),
+/// and protection changes made to open a page for a write and close it again: totals
+/// since the start.
+static PAGES: AtomicU64 = AtomicU64::new(0);
+static RUNS: AtomicU64 = AtomicU64::new(0);
+static PLAIN_RUNS: AtomicU64 = AtomicU64::new(0);
+static PROTECTS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether landings write runs with plain stores (module documentation): wherever the
+/// copy exists. Tests compare with the OS's copy alone on their own thread.
+fn bulk() -> bool {
+    #[cfg(test)]
+    if let Some(on) = BULK_HERE.get() {
+        return on;
+    }
+    cfg!(target_arch = "x86_64")
+}
+
+/// Writes `runs`, all inside one page, in order: with plain stores while `plain` and they
+/// do not fault, then with the OS's copy (the first store that faults sends it and the
+/// runs after it there). The runs that could not be written.
+fn copy_runs<'a>(runs: &[(Addr, &'a [u8])], mut plain: bool) -> Vec<(Addr, &'a [u8])> {
+    let mut failed = Vec::new();
+    let mut n = 0u64;
+    for &(at, b) in runs {
+        #[cfg(target_arch = "x86_64")]
+        if plain {
+            // SAFETY: title memory, written by no reference of ours; a fault leaves
+            // through the copy's failing exit.
+            if unsafe { super::safecopy::copy(at as *mut u8, b) } {
+                n += 1;
+                continue;
+            }
+            plain = false;
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        let _ = &mut plain;
+        if !os_write(at, b) {
+            failed.push((at, b));
+        }
+    }
+    PLAIN_RUNS.fetch_add(n, Ordering::Relaxed);
+    #[cfg(test)]
+    PLAIN_RUNS_HERE.set(PLAIN_RUNS_HERE.get() + n);
+    failed
+}
+
+/// [`protect`], counted ([`PROTECTS`]).
+#[track_caller]
+fn counted_protect(at: u64, len: u64, protection: u32) -> bool {
+    PROTECTS.fetch_add(1, Ordering::Relaxed);
+    protect(at, len, protection)
+}
 
 #[cfg(test)]
 thread_local! {
     /// The OS's copies made on this thread (tests count their own).
     static OS_WRITES_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Runs written with plain stores on this thread.
+    static PLAIN_RUNS_HERE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    /// Plain stores for this thread's landings or the OS's copy alone (`None`: plain).
+    static BULK_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 /// The first three as [`take_write_counts`] last took them.
 static TAKEN: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
@@ -108,11 +177,26 @@ pub fn take_write_counts() -> [u64; 3] {
 
 /// The totals since the start: page-by-page writes, their pages, questions to the OS,
 /// waits for a fault handler opening the page, and their nanoseconds; the OS's copies;
-/// runs and bytes landed through a section's window (`crate::landing`).
+/// runs and bytes landed through a section's window; pages landed into, runs given,
+/// runs written with plain stores, and protection changes to open and close pages
+/// (`crate::landing`).
 #[must_use]
-pub fn write_totals() -> [u64; 8] {
-    [&SLOW_WRITES, &SLOW_PAGES, &SLOW_QUERIES, &OPENING_WAITS, &OPENING_NS, &OS_WRITES, &WINDOW_RUNS, &WINDOW_BYTES]
-        .map(|c| c.load(Ordering::Relaxed))
+pub fn write_totals() -> [u64; 12] {
+    [
+        &SLOW_WRITES,
+        &SLOW_PAGES,
+        &SLOW_QUERIES,
+        &OPENING_WAITS,
+        &OPENING_NS,
+        &OS_WRITES,
+        &WINDOW_RUNS,
+        &WINDOW_BYTES,
+        &PAGES,
+        &RUNS,
+        &PLAIN_RUNS,
+        &PROTECTS,
+    ]
+    .map(|c| c.load(Ordering::Relaxed))
 }
 
 /// Lands the runs whose bytes live in a section with a window registered
@@ -167,9 +251,14 @@ const fn opened(own: u32) -> u32 {
 
 /// Writes `runs`, all inside `page` ([`ProcessTitle::write_runs`]).
 fn write_page(page: u64, runs: &[(Addr, &[u8])]) -> Result<(), MemError> {
-    let guarded = matches!(table::get(page), Entry::ReadOnly { .. } | Entry::Opening(_));
-    let mut left: Vec<(Addr, &[u8])> =
-        if guarded { runs.to_vec() } else { runs.iter().copied().filter(|&(at, b)| !os_write(at, b)).collect() };
+    PAGES.fetch_add(1, Ordering::Relaxed);
+    let entry = table::get(page);
+    let bulk = bulk();
+    // A read-only guard of ours is claimed and opened first; with plain stores, so is a
+    // no-access one (no store could go). Others take the runs as they are.
+    let open_first = matches!(entry, Entry::ReadOnly { .. } | Entry::Opening(_))
+        || (bulk && matches!(entry, Entry::NoAccess(_)));
+    let mut left: Vec<(Addr, &[u8])> = if open_first { runs.to_vec() } else { copy_runs(runs, bulk) };
     for ask_os in [false, true] {
         if left.is_empty() {
             return Ok(());
@@ -177,15 +266,8 @@ fn write_page(page: u64, runs: &[(Addr, &[u8])]) -> Result<(), MemError> {
         SLOW_WRITES.fetch_add(1, Ordering::Relaxed);
         SLOW_PAGES.fetch_add(1, Ordering::Relaxed);
         let todo = std::mem::take(&mut left);
-        let mut failed = Vec::new();
-        let opened = writable_asking(page, Access::Write, ask_os, || {
-            for &(at, b) in &todo {
-                if !os_write(at, b) {
-                    failed.push((at, b));
-                }
-            }
-        });
-        left = if opened.is_some() { failed } else { todo };
+        let opened = writable_asking(page, Access::Write, ask_os, || copy_runs(&todo, bulk));
+        left = opened.unwrap_or(todo);
     }
     if left.is_empty() { Ok(()) } else { Err(unmapped(page, OS_PAGE as usize)) }
 }
@@ -222,9 +304,9 @@ fn writable_asking<R>(page: u64, also: Access, ask_os: bool, f: impl FnOnce() ->
                 if !table::replace(page, Entry::ReadOnly { own, head }, Entry::Opening(own)) {
                     continue;
                 }
-                let open = protect(page, OS_PAGE, if usable(own) { own } else { opened(own) });
+                let open = counted_protect(page, OS_PAGE, if usable(own) { own } else { opened(own) });
                 let r = open.then(f);
-                protect(page, OS_PAGE, without_write(own));
+                counted_protect(page, OS_PAGE, without_write(own));
                 table::set(page, Entry::ReadOnly { own, head });
                 return r;
             }
@@ -237,11 +319,11 @@ fn writable_asking<R>(page: u64, also: Access, ask_os: bool, f: impl FnOnce() ->
                 if usable(was) {
                     return Some(f());
                 }
-                if !protect(page, OS_PAGE, opened(was)) {
+                if !counted_protect(page, OS_PAGE, opened(was)) {
                     return None;
                 }
                 let r = f();
-                protect(page, OS_PAGE, was);
+                counted_protect(page, OS_PAGE, was);
                 return Some(r);
             }
         }
@@ -313,12 +395,14 @@ impl TitleMemory for ProcessTitle {
     /// the OS (the title may have changed or freed it meanwhile: the claim does not pin a
     /// page in the OS) and is tried once more; then it is reported (the first error), and
     /// the other pages are written. The guard and the table entry are put back on every
-    /// path. Each run is written with the OS's copy, never a plain store into the title's
-    /// view.
+    /// path. Each run is written with plain stores that fail instead of faulting, and
+    /// where one faults with the OS's copy (module documentation); only the runs' bytes
+    /// are written.
     ///
     /// Runs into a section with a window ([`super::window`]) go through it first, with plain
     /// copies: no system call, no protection changed, no page of the title opened.
     fn write_runs(&mut self, runs: &[(Addr, PhysSpan, &[u8])]) -> Result<(), MemError> {
+        RUNS.fetch_add(runs.len() as u64, Ordering::Relaxed);
         let runs = write_through_windows(runs);
         let runs = runs.as_slice();
         let mut first = Ok(());
@@ -760,6 +844,196 @@ mod tests {
         unsafe { VirtualFree(base as *mut c_void, 0, MEM_RELEASE) };
     }
 
+    /// Runs `f` with this thread's landings writing with plain stores or with the OS's
+    /// copy alone (as before #152), then with plain stores again.
+    fn with_bulk<R>(on: bool, f: impl FnOnce() -> R) -> R {
+        BULK_HERE.set(Some(on));
+        let r = f();
+        BULK_HERE.set(None);
+        r
+    }
+
+    /// A landing's pages, as [`same_bytes_with_and_without_bulk`] sets each up.
+    #[derive(Clone, Copy, Debug)]
+    enum Setup {
+        /// No guard of ours, the table not told (`Free`).
+        Free,
+        /// No guard of ours, the table says open read-write.
+        Open,
+        /// A read-only guard of ours.
+        Guarded,
+        /// The title made it read-only (the table says open read-write).
+        TitleReadOnly,
+        /// Decommitted under the landing (the table says open).
+        Gone,
+    }
+
+    /// Lands `runs` (offsets and bytes, into `n` pages set up as `setups`, the title's
+    /// own bytes `fill` first and a title store at `free_byte`) with or without plain
+    /// stores: the result, the pages' bytes after, and their protections.
+    fn land_once(bulk: bool, setups: &[Setup], fill: &[u8], runs: &[(u64, Vec<u8>)]) -> (bool, Vec<u8>, Vec<Option<u32>>) {
+        use windows_sys::Win32::System::Memory::{MEM_DECOMMIT, PAGE_READONLY};
+        let n = setups.len() as u64;
+        let base = pages(n);
+        // SAFETY: our own committed pages, writable now.
+        unsafe { std::ptr::copy_nonoverlapping(fill.as_ptr(), base as *mut u8, fill.len()) };
+        for (k, s) in setups.iter().enumerate() {
+            let page = base + k as u64 * OS_PAGE;
+            match s {
+                Setup::Free => table::set(page, Entry::Free),
+                Setup::Open => table::set(page, Entry::Open(PAGE_READWRITE)),
+                Setup::Guarded => guard(page, 1),
+                Setup::TitleReadOnly => {
+                    table::set(page, Entry::Open(PAGE_READWRITE));
+                    assert!(protect(page, OS_PAGE, PAGE_READONLY));
+                }
+                Setup::Gone => {
+                    table::set(page, Entry::Open(PAGE_READWRITE));
+                    // SAFETY: our own page, decommitted on purpose.
+                    assert_ne!(unsafe { VirtualFree(page as *mut c_void, OS_PAGE as usize, MEM_DECOMMIT) }, 0);
+                }
+            }
+        }
+        let phys = PhysSpan::new(Backing::Section(1), Span::new(0, n * OS_PAGE));
+        let r: Vec<(Addr, PhysSpan, &[u8])> = runs.iter().map(|(o, b)| (base + o, phys, &b[..])).collect();
+        let ok = with_bulk(bulk, || ProcessTitle.write_runs(&r)).is_ok();
+        let prot: Vec<Option<u32>> = (0..n).map(|k| protection_now(base + k * OS_PAGE)).collect();
+        let mut after = Vec::new();
+        for (k, s) in setups.iter().enumerate() {
+            let page = base + k as u64 * OS_PAGE;
+            if matches!(s, Setup::Gone) {
+                after.extend(std::iter::repeat_n(0xCD, OS_PAGE as usize));
+            } else {
+                assert!(protect(page, OS_PAGE, PAGE_READWRITE));
+                after.extend(read_back(page, OS_PAGE as usize));
+            }
+            table::set(page, Entry::Free);
+        }
+        free(base);
+        (ok, after, prot)
+    }
+
+    /// Random runs over pages of every kind land the same bytes with plain stores as with
+    /// the OS's copy, one by one: the same result, the same bytes everywhere (the title's
+    /// bytes between the runs untouched), the same protections after.
+    #[test]
+    fn same_bytes_with_and_without_bulk() {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let all = [Setup::Free, Setup::Open, Setup::Guarded, Setup::TitleReadOnly, Setup::Gone];
+        for round in 0..20 {
+            let setups: Vec<Setup> = (0..4).map(|_| all[(next() % 5) as usize]).collect();
+            let len = setups.len() as u64 * OS_PAGE;
+            let fill: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            // Runs sorted and disjoint, some across page edges, of 1 to 40 bytes.
+            let mut runs = Vec::new();
+            let mut at = next() % 16;
+            while at < len {
+                let n = (1 + next() % 40).min(len - at);
+                runs.push((at, (0..n).map(|_| next() as u8).collect::<Vec<u8>>()));
+                at += n + 1 + next() % 64;
+            }
+            let old = land_once(false, &setups, &fill, &runs);
+            let new = land_once(true, &setups, &fill, &runs);
+            assert_eq!(old.0, new.0, "round {round} {setups:?}: the result");
+            assert!(old.1 == new.1, "round {round} {setups:?}: the bytes");
+            assert_eq!(old.2, new.2, "round {round} {setups:?}: the protections");
+            // And the bytes are the runs over the title's own.
+            let mut want = fill.clone();
+            for (o, b) in &runs {
+                want[*o as usize..*o as usize + b.len()].copy_from_slice(b);
+            }
+            for (k, s) in setups.iter().enumerate() {
+                let r = k * OS_PAGE as usize..(k + 1) * OS_PAGE as usize;
+                if !matches!(s, Setup::Gone) {
+                    assert!(new.1[r.clone()] == want[r], "round {round} page {k} {s:?}");
+                }
+            }
+        }
+    }
+
+    /// With plain stores, ten thousand runs over unguarded pages take no system call and
+    /// none over guarded ones but the claim and two protection changes a page; the guard
+    /// is back, and the title's store to a byte no run covers stays.
+    #[test]
+    fn bulk_landing_makes_no_copy_by_the_os() {
+        use super::super::ring::Kind;
+        for guarded in [false, true] {
+            let base = pages(4);
+            let phys = PhysSpan::new(Backing::Section(1), Span::new(0, 4 * OS_PAGE));
+            let (offsets, free_byte) = scattered(10_000, 4 * OS_PAGE);
+            // SAFETY: our own committed page, writable before any guard goes on.
+            unsafe { std::ptr::write_volatile((base + free_byte) as *mut u8, 0xEE) };
+            if guarded {
+                guard(base, 4);
+            }
+            let value = [0xABu8];
+            let runs: Vec<(Addr, PhysSpan, &[u8])> = offsets.iter().map(|&o| (base + o, phys, &value[..])).collect();
+            let pages_of: Vec<u64> = (0..4).map(|k| base + k * OS_PAGE).collect();
+            let after = last_seq(&pages_of);
+            let (os_before, plain_before) = (OS_WRITES_HERE.get(), PLAIN_RUNS_HERE.get());
+            with_bulk(true, || ProcessTitle.write_runs(&runs)).unwrap();
+            assert_eq!(OS_WRITES_HERE.get() - os_before, 0, "no copy by the OS (guarded {guarded})");
+            assert_eq!(PLAIN_RUNS_HERE.get() - plain_before, 10_000);
+            for &p in &pages_of {
+                let (claims, protects) = if guarded { (1, 2) } else { (0, 0) };
+                assert_eq!(since(p, after, Kind::Replaced), claims, "{p:#x}");
+                assert_eq!(since(p, after, Kind::Protect), protects, "{p:#x}");
+            }
+            let all = read_back(base, (4 * OS_PAGE) as usize);
+            assert!(offsets.iter().all(|&o| all[o as usize] == 0xAB));
+            assert_eq!(all[free_byte as usize], 0xEE, "the title's store to an unchanged byte stays");
+            if guarded {
+                assert_eq!(protection_now(base), Some(without_write(PAGE_READWRITE)), "the guard is back");
+                unguard(base, 4);
+            }
+            free(base);
+        }
+    }
+
+    /// A title thread storing to bytes between the runs all through many landings with
+    /// plain stores: its last store is there after, every time (no landing writes a byte
+    /// it was not given, so none puts an old one back).
+    #[test]
+    fn title_stores_between_runs_survive_bulk_landings() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        let base = pages(1);
+        let phys = PhysSpan::new(Backing::Section(1), Span::new(0, OS_PAGE));
+        // The runs: every other 8 bytes; the title's bytes: the 8 between.
+        let gap = base + 8;
+        let stop = Arc::new(AtomicBool::new(false));
+        let title = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                let mut v = 0u64;
+                while !stop.load(Ordering::Relaxed) {
+                    v += 1;
+                    // SAFETY: our own committed page; aligned.
+                    unsafe { AtomicU64::from_ptr(gap as *mut u64) }.store(v, Ordering::Relaxed);
+                }
+                v
+            })
+        };
+        let bytes = [0x11u8; 8];
+        let runs: Vec<(Addr, PhysSpan, &[u8])> =
+            (0..OS_PAGE / 16).map(|k| (base + k * 16, phys, &bytes[..])).collect();
+        for _ in 0..2_000 {
+            with_bulk(true, || ProcessTitle.write_runs(&runs)).unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        let last = title.join().unwrap();
+        // SAFETY: as above.
+        assert_eq!(unsafe { AtomicU64::from_ptr(gap as *mut u64) }.load(Ordering::Relaxed), last);
+        assert_eq!(read_back(base, 8), bytes);
+        free(base);
+    }
+
     /// A section of our own and views of it: one for the window, the others the title's.
     struct TestSection {
         handle: *mut c_void,
@@ -838,8 +1112,10 @@ mod tests {
         std::sync::Arc::new(TestWindow { base, committed, calls: AtomicU64::new(0), on_call: None })
     }
 
+    /// Runs written through the title's view on this thread: the OS's copies and the runs
+    /// written with plain stores.
     fn os_writes_here() -> u64 {
-        OS_WRITES_HERE.get()
+        OS_WRITES_HERE.get() + PLAIN_RUNS_HERE.get()
     }
 
     /// `n` offsets spread over `len` bytes, and a byte none of them is.
@@ -907,12 +1183,12 @@ mod tests {
         // No window.
         let before = os_writes_here();
         ProcessTitle.write_runs(&[run(0x10), run(OS_PAGE + 0x10)]).unwrap();
-        assert_eq!(os_writes_here() - before, 2, "both by the OS's copy");
+        assert_eq!(os_writes_here() - before, 2, "both through the title's view");
         // A window over the first page only: the second page's run goes the old way.
         super::super::window::register(ID, test_window(window, OS_PAGE));
         let before = os_writes_here();
         ProcessTitle.write_runs(&[run(0x20), run(OS_PAGE + 0x20)]).unwrap();
-        assert_eq!(os_writes_here() - before, 1, "only the uncommitted part by the OS's copy");
+        assert_eq!(os_writes_here() - before, 1, "only the uncommitted part through the title's view");
         super::super::window::forget(ID);
         for o in [0x10, OS_PAGE + 0x10, 0x20, OS_PAGE + 0x20] {
             assert_eq!(read_back(title + o, 2), value, "run at {o:#x}");
