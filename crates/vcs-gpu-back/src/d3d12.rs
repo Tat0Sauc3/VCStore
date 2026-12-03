@@ -249,6 +249,8 @@ pub struct D3d12Host {
     debug_seen: Mutex<std::collections::HashSet<i32>>,
     /// Barriers dropped: the host knows no resource of that number.
     unknown_barriers: std::sync::atomic::AtomicU64,
+    /// Why ([`unknown::Unknown`]).
+    unknown: Mutex<unknown::Unknown>,
 }
 
 /// An image view's texture: address, dimension, width, height, layers, mips, format,
@@ -380,6 +382,7 @@ impl D3d12Host {
             view_census: Mutex::new(ViewCensus::default()),
             debug_seen: Mutex::new(std::collections::HashSet::new()),
             unknown_barriers: std::sync::atomic::AtomicU64::new(0),
+            unknown: Mutex::new(unknown::Unknown::default()),
         })
     }
 
@@ -626,14 +629,17 @@ impl D3d12Host {
         )
     }
 
-    /// A barrier names a resource the host does not know: dropped, counted (the first 16
-    /// said as warnings, the rest at debug).
+    /// A barrier names a resource the host does not know: dropped, counted by why
+    /// ([`unknown`]; the first of each why said as a warning, but a buffer's, which is
+    /// expected; the rest at debug).
     fn unknown_barrier(&self, resource: ResourceId) {
-        let n = self.unknown_barriers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if n < 16 {
-            tracing::warn!(?resource, "a barrier on a resource the host does not know (the first 16 said; counted in the desc line)");
+        self.unknown_barriers.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let read_only = self.read_only.to_make(resource).is_some();
+        let (why, say) = lock(&self.unknown).note(resource, read_only);
+        if say {
+            tracing::warn!(?resource, why, "a barrier on a resource the host does not know, dropped (the first of its why; counted in the desc line)");
         } else {
-            tracing::debug!(?resource, "a barrier on a resource the host does not know");
+            tracing::debug!(?resource, why, "a barrier on a resource the host does not know");
         }
     }
 
@@ -641,6 +647,12 @@ impl D3d12Host {
     #[must_use]
     pub fn unknown_barriers(&self) -> u64 {
         self.unknown_barriers.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Those barriers by why ([`unknown`]).
+    #[must_use]
+    pub fn unknown_barrier_whys(&self) -> Vec<(&'static str, u64)> {
+        lock(&self.unknown).counts()
     }
 
     /// Where each queue stands now (the value each last signalled).
@@ -2150,15 +2162,18 @@ impl crate::resources::TitleResources for D3d12Host {
         if !desc.host_made() {
             if (2..=4).contains(&desc.dimension) {
                 self.read_only.told(id, *desc);
+            } else {
+                lock(&self.unknown).buffer(id);
             }
             return Ok(());
         }
-        let r = title_texture(&self.device, desc)?;
+        let r = title_texture(&self.device, desc).inspect_err(|_| lock(&self.unknown).refused(id))?;
         self.register(id, &r, ResKind::Texture);
         Ok(())
     }
 
     fn released(&self, id: ResourceId) {
+        lock(&self.unknown).released(id);
         self.read_only.forget(id);
         let Some((r, _)) = write(&self.resources).remove(&id) else {
             return;
@@ -2442,6 +2457,7 @@ pub mod fill;
 #[cfg(test)]
 mod tests;
 mod timing;
+mod unknown;
 pub mod views;
 
 pub use timing::ListTime;
