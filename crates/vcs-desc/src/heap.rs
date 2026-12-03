@@ -47,7 +47,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
-use crate::cache::{CacheCounters, ViewCache, ViewKey};
+use crate::cache::{CacheCounters, CacheError, ViewCache, ViewKey};
 use crate::decode::{IMAGE_BYTES, Invalid, View, decode_view, view_words};
 use crate::host::{Host, HostSlot, Usage};
 use crate::interp::Interpreted;
@@ -750,7 +750,11 @@ impl DescHeap {
             (false, _) => Usage::Srv,
         };
         let key = ViewKey::of(&view, generation, usage).expect("not null");
-        if let Ok(staged) = self.cache.get(&key, &view, host) {
+        let got = self.cache.get(&key, &view, host);
+        if let Err(CacheError::Make(e)) = got {
+            crate::census::note(e.0, crate::census::From::Direct(i), usage, key.words, &view);
+        }
+        if let Ok(staged) = got {
             host.copy(i, staged);
             self.placed(i, Some(&view));
             self.counters.direct_views += 1;
@@ -851,7 +855,7 @@ impl DescHeap {
             }
             self.tables.remove(&key);
         }
-        let (_, slot) = self.make_in_ring(key, &views, Some(fence), host)?;
+        let (_, slot) = self.make_in_ring(key, &views, Some(fence), Some(first), host)?;
         Ok(Bound::Ring(slot))
     }
 
@@ -862,6 +866,7 @@ impl DescHeap {
         key: TableKey,
         views: &[Option<View>],
         fence: Option<Fence>,
+        first: Option<u32>,
         host: &mut dyn Host,
     ) -> Result<(RunId, HostSlot), DescError> {
         let n = views.len() as u32;
@@ -890,8 +895,12 @@ impl DescHeap {
                 self.placed(dst, None);
                 continue;
             };
-            let staged = self.cache.get(entry, view, host).ok();
-            if let Some(staged) = staged {
+            let got = self.cache.get(entry, view, host);
+            if let Err(CacheError::Make(e)) = got {
+                let from = crate::census::From::Table { first, entry: k as u32 };
+                crate::census::note(e.0, from, entry.usage, entry.words, view);
+            }
+            if let Ok(staged) = got {
                 host.copy(dst, staged);
                 self.placed(dst, Some(view));
             } else {
@@ -929,7 +938,7 @@ impl DescHeap {
             }
             self.tables.remove(&key);
         }
-        self.make_in_ring(key, views, None, host)
+        self.make_in_ring(key, views, None, None, host)
             .map(|(run, slot)| (run, slot, false))
     }
 

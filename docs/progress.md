@@ -113,6 +113,28 @@ opening sequence to 155 s, A pressed at 20 s (run `20261203-102749`):
   The workers keep up with the title's reads, so decoding in parallel (step 2 of #77)
   has nothing to gain here.
 
+### Views the host did not make (2026-12-03)
+
+`VCSTORE_VIEW_CENSUS=1` (#79), opening sequence to 150 s, A pressed at 20 s (run
+`20261203-112009`). Attempts by reason (a view not made is asked for again at each use):
+
+- No host resource holds the address: 168,678. The samples have address 0, and their
+  words read as four floats (0, 0, 1 or -1, 0): data in slots no descriptor was written
+  to. The slot reads null, which is right.
+- Raw buffer not 4-byte aligned: 43,117; raw buffer view not starting on 16 bytes: 11,696.
+  Consecutive slots hold the same descriptor with the address one byte further on each
+  slot, all inside one 3 GiB buffer the title made with unordered access.
+- An image view of a buffer: 13,154; image inside a resource: 421. Block-compressed
+  textures with mips placed inside that same 3 GiB buffer; we made the range as a
+  buffer, so the image views are not made.
+- Buffer view of no elements: 1,411. The first refused lies in the 3 GiB buffer; the
+  census samples read as small integers (data, not a descriptor).
+- Unordered access to a resource made without it: 765. Among them a compute write to a
+  texture array inside the 3 GiB buffer, whose host copy was made without unordered
+  access; that write is dropped.
+- Also: a format outside the texture's family 480, unordered access in a format the card
+  does not take 51, mips past the texture's 4.
+
 ## Boot history
 
 Each boot of a title stopped somewhere; the PR that fixed it is named.

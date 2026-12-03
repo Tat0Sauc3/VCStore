@@ -54,6 +54,7 @@
 //!   staging views must live somewhere, and keying them by content costs nothing more.
 
 pub mod cache;
+pub mod census;
 pub mod check;
 pub mod decode;
 pub mod encode;
