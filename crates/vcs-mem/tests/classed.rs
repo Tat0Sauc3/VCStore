@@ -1068,7 +1068,9 @@ fn desc_is_told_what_was_written_and_reads_without_a_fault() {
         })
         .unwrap();
         assert_eq!(m.stats().bytes_in - before, page.len());
-        // A card write there is a write too.
+        // A card write there is a write too (where the title lets the GPU write: #139).
+        let written = s(heap.start, heap.start + 0x100);
+        m.set_attrs(written, Attrs { gpu: GpuAccess::ReadWrite, ..descriptors() }).unwrap();
         m.submit(&Submission {
             fence: Fence(3),
             writes: vec![s(heap.start, heap.start + 0x100)],

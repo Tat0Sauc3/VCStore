@@ -124,11 +124,12 @@ impl UseHint {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
 pub enum GpuAccess {
     /// The GPU does not use it.
-    #[default]
     None,
     /// The GPU reads it.
     Read,
-    /// The GPU reads and writes it.
+    /// The GPU reads and writes it: also what nothing said means (a protection without
+    /// graphics bits leaves the GPU free to write; #139 clips card writes elsewhere).
+    #[default]
     ReadWrite,
 }
 

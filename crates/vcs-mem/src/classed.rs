@@ -55,7 +55,7 @@ use crate::card::{
 use crate::class::{Class, ClassCounters, Epoch};
 use crate::guard::{FakeOs, Guard, Guards};
 use crate::iface::{
-    Attrs, Fence, KernelWrite, LockId, Mem, MemError, Protection, SectionId, Submission, Watcher,
+    Attrs, CpuCaching, Fence, GpuAccess, KernelWrite, LockId, Mem, MemError, Protection, SectionId, Submission, Watcher,
 };
 use crate::range_map::{Piece, RangeMap};
 use crate::ranges::{HOT_STREAK, Ranges, Seen};
@@ -102,6 +102,11 @@ pub struct Config {
     /// depends on how the card's writes were cut, so tests that compare two cuttings
     /// turn it off.
     pub fresh_by_compare: bool,
+    /// [`Config::fresh_by_compare`] reads the title's bytes back through write-combined and
+    /// uncached views too (#139). Off: such a landing takes one insert per run, unread (a
+    /// CPU read of such memory goes to memory at every access). On by default until
+    /// measured (`VCSTORE_MEM_SKIP_UNCACHED_COMPARE`).
+    pub compare_uncached: bool,
 }
 
 impl Config {
@@ -113,6 +118,7 @@ impl Config {
         keep_hot: true,
         check_every: 0,
         fresh_by_compare: true,
+        compare_uncached: true,
     };
 
     /// The mechanisms as they were before the three switches (for measuring).
@@ -285,6 +291,46 @@ static LATELY_FULL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 pub fn landing_fixes() -> [u64; 3] {
     use std::sync::atomic::Ordering::Relaxed;
     [OWN_UNDER_LATER.load(Relaxed), NOT_TWICE.load(Relaxed), LATELY_FULL.load(Relaxed)]
+}
+
+/// Over the run ([`gpu_protection_clips`]).
+static GPU_BARRED_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static NOT_COMPARED_UNCACHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Over the run (#139): bytes of card writes left out because the title maps them so the
+/// GPU cannot write them (read-only, or not GPU-visible); landings whose title bytes were
+/// not read back to compare because the view is write-combined or uncached
+/// ([`Config::compare_uncached`] off).
+#[must_use]
+pub fn gpu_protection_clips() -> [u64; 2] {
+    use std::sync::atomic::Ordering::Relaxed;
+    [GPU_BARRED_BYTES.load(Relaxed), NOT_COMPARED_UNCACHED.load(Relaxed)]
+}
+
+/// #139: the parts of a card write through view `va` (showing `phys`) that the GPU may
+/// write there, and the bytes left out: all of it but where the title gave the view a GPU
+/// protection without write (read-only, or not GPU-visible). On the console a GPU write
+/// there faults, so those bytes are never the card's: not declared written, never landed
+/// over what the title keeps there. Where the title said nothing of the GPU it may write.
+pub(crate) fn gpu_writable(attrs: &RangeMap<Attrs>, va: Span, phys: PhysSpan) -> (Vec<(Span, PhysSpan)>, u64) {
+    let mut barred: Vec<Span> = attrs
+        .overlapping(va)
+        .into_iter()
+        .filter(|(_, a)| a.gpu != GpuAccess::ReadWrite)
+        .map(|(s, _)| s)
+        .collect();
+    if barred.is_empty() {
+        return (vec![(va, phys)], 0);
+    }
+    let cut = barred.iter().map(|s| s.len()).sum();
+    let parts = crate::span::uncovered(va, &mut barred)
+        .into_iter()
+        .map(|s| {
+            let at = phys.span.start + (s.start - va.start);
+            (s, PhysSpan::new(phys.backing, Span::new(at, at + s.len())))
+        })
+        .collect();
+    (parts, cut)
 }
 
 /// `changed` (sorted runs) without the parts that lie in `landed` (sorted runs) and for
@@ -1780,6 +1826,10 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             .into_iter()
             .find(|(_, p)| p.span == over.span)
             .map(|(va, _)| va.start)?;
+        if !self.cfg.compare_uncached && !self.cpu_cached(Span::new(va, va + len)) {
+            NOT_COMPARED_UNCACHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return None;
+        }
         let mut title = vec![0; buf.len()];
         self.title.read(va, over, &mut title).ok()?;
         // Not fresh: bytes that differ, and those a later write or the card still holds.
@@ -2271,11 +2321,15 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         }
         let mut writes = Vec::new();
         for &span in &sub.writes {
-            writes.extend(self.space.resolve(span)?);
+            for (va, phys) in self.space.resolve(span)? {
+                writes.extend(self.gpu_writable(va, phys));
+            }
         }
         let named = writes.len();
         for &span in unnamed {
-            writes.extend(self.space.resolve(span)?);
+            for (va, phys) in self.space.resolve(span)? {
+                writes.extend(self.gpu_writable(va, phys));
+            }
         }
         let mut labels = Vec::new();
         for label in &sub.labels {
@@ -2452,6 +2506,20 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         self.stats.submissions += 1;
         self.ranges.advance();
         Ok(())
+    }
+
+    /// [`gpu_writable`], counted.
+    fn gpu_writable(&self, va: Span, phys: PhysSpan) -> Vec<(Span, PhysSpan)> {
+        let (parts, barred) = gpu_writable(&self.attrs, va, phys);
+        GPU_BARRED_BYTES.fetch_add(barred, std::sync::atomic::Ordering::Relaxed);
+        parts
+    }
+
+    /// Whether the CPU reads all of `va` through its caches (the title said nothing else):
+    /// a read of write-combined or uncached memory goes to memory at every access, many
+    /// times slower, so it is not read back only to compare.
+    fn cpu_cached(&self, va: Span) -> bool {
+        self.attrs.overlapping(va).iter().all(|(_, a)| a.cpu == CpuCaching::Cached)
     }
 
     /// [`Config::check_every`]: the bytes of `wanted` (what the submission reads and
@@ -2896,6 +2964,61 @@ mod tests {
         assert_eq!(a, classes_after(merged));
         assert_eq!(a[0], Some(Class::G), "the block the CPU left alone");
         assert_ne!(a[4], Some(Class::G), "the block the CPU just wrote");
+    }
+
+    /// #139: a card write over a view the title maps GPU-read-only (or not GPU-visible) is
+    /// not declared there and never lands there: the title's own bytes stay. Beside it,
+    /// where the GPU may write (said, or not said), the write lands as before.
+    #[test]
+    fn card_writes_never_land_where_the_title_maps_the_gpu_without_write() {
+        let mut m = FakeClassMem::fake(Config::default());
+        let all = s(0x10 * P, 0x14 * P);
+        m.reserve(all).unwrap();
+        m.section_created(1, 4 * P).unwrap();
+        m.map_view(all, 1, 0, Protection::READ_WRITE).unwrap();
+        let gpu = |gpu| Attrs { gpu, ..Attrs::default() };
+        let (writable, read_only, unseen, unsaid) =
+            (s(0x10 * P, 0x11 * P), s(0x11 * P, 0x12 * P), s(0x12 * P, 0x13 * P), s(0x13 * P, 0x14 * P));
+        m.set_attrs(writable, gpu(GpuAccess::ReadWrite)).unwrap();
+        m.set_attrs(read_only, gpu(GpuAccess::Read)).unwrap();
+        m.set_attrs(unseen, gpu(GpuAccess::None)).unwrap();
+        m.cpu_write(all, 5).unwrap();
+        let before = [writable, read_only, unseen, unsaid].map(|r| m.cpu_digest(r).unwrap());
+        let barred = gpu_protection_clips()[0];
+        m.submit(&Submission {
+            fence: Fence(1),
+            writes: vec![all],
+            ..Submission::default()
+        })
+        .unwrap();
+        m.retire(Fence(1)).unwrap();
+        let after = [writable, read_only, unseen, unsaid].map(|r| m.cpu_digest(r).unwrap());
+        assert_ne!(after[0], before[0], "GPU read-write: the card's write lands");
+        assert_eq!(after[1], before[1], "GPU read-only: the title's bytes stay");
+        assert_eq!(after[2], before[2], "not GPU-visible: the title's bytes stay");
+        assert_ne!(after[3], before[3], "nothing said of the GPU: it may write, the write lands");
+        assert!(!m.in_flight(read_only), "never declared written");
+        assert!(gpu_protection_clips()[0] >= barred + 2 * P, "counted");
+    }
+
+    /// #139: with [`Config::compare_uncached`] off, the title's bytes are read back to compare
+    /// with the card's only through views the CPU reads cached (said, or not said);
+    /// write-combined and uncached ones are not.
+    #[test]
+    fn write_combined_and_uncached_views_are_not_read_back_to_compare() {
+        let mut m = FakeClassMem::fake(Config::default());
+        let all = s(0x10 * P, 0x13 * P);
+        m.reserve(all).unwrap();
+        m.section_created(1, 3 * P).unwrap();
+        m.map_view(all, 1, 0, Protection::READ_WRITE).unwrap();
+        let cpu = |cpu| Attrs { cpu, gpu: GpuAccess::ReadWrite, ..Attrs::default() };
+        m.set_attrs(s(0x10 * P, 0x11 * P), cpu(CpuCaching::Cached)).unwrap();
+        m.set_attrs(s(0x11 * P, 0x12 * P), cpu(CpuCaching::WriteCombined)).unwrap();
+        m.set_attrs(s(0x12 * P, 0x12 * P + 0x100), cpu(CpuCaching::Uncached)).unwrap();
+        assert!(m.cpu_cached(s(0x10 * P, 0x11 * P)));
+        assert!(!m.cpu_cached(s(0x10 * P, 0x11 * P + 1)), "one write-combined byte");
+        assert!(!m.cpu_cached(s(0x12 * P, 0x12 * P + 0x80)), "uncached");
+        assert!(m.cpu_cached(s(0x12 * P + 0x100, 0x13 * P)), "nothing said: cached");
     }
 
     /// Fresh bytes are copied once, whatever submission reads them next and whether or

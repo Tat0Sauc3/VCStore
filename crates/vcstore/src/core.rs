@@ -76,7 +76,14 @@ fn mem_config() -> vcs_mem::Config {
     if check_every > 0 {
         tracing::info!(check_every, "mem: the card's copy checked against the title's every N submissions (VCSTORE_MEM_CHECK_EVERY)");
     }
-    vcs_mem::Config { check_every, ..vcs_mem::Config::default() }
+    // `VCSTORE_MEM_SKIP_UNCACHED_COMPARE=1` (off by default, #139): a landing does not read
+    // the title's bytes back to compare through a write-combined or uncached view
+    // (`vcs_mem::Config::compare_uncached`).
+    let skip_uncached = std::env::var("VCSTORE_MEM_SKIP_UNCACHED_COMPARE").is_ok_and(|v| v == "1");
+    if skip_uncached {
+        tracing::info!("mem: no read-back to compare through write-combined or uncached views (VCSTORE_MEM_SKIP_UNCACHED_COMPARE)");
+    }
+    vcs_mem::Config { check_every, compare_uncached: !skip_uncached, ..vcs_mem::Config::default() }
 }
 
 /// `mem` behind its shared front, and the stagings it hands the back end. On the device's
@@ -468,6 +475,14 @@ impl FrameThread {
                         let cut = crate::plug::views_cut();
                         if cut > 0 {
                             tracing::info!(cut, "table entries' buffer views written through, taken only in part (larger than is brought back; whole run)");
+                        }
+                        let [gpu_barred, not_compared] = vcs_mem::classed::gpu_protection_clips();
+                        if gpu_barred + not_compared > 0 {
+                            tracing::info!(
+                                gpu_barred_bytes = gpu_barred,
+                                landings_not_compared = not_compared,
+                                "GPU page protection: card-write bytes left out where the title maps them read-only or not GPU-visible, and landings not read back to compare through write-combined or uncached views (whole run)"
+                            );
                         }
                         let clamps = vcs_gpu_front::indirect::clamps();
                         if clamps.passes > 0 {
