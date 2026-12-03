@@ -533,6 +533,26 @@ impl Builder<'_> {
                 }
                 None
             }
+            Call::CopyTexture { dst, src, .. } => {
+                // A subresource side is the host's copy of a texture; a placed side is
+                // title memory (its buffer whole, as a copy of memory takes it).
+                for (place, state) in [(src, State::COPY_SOURCE), (dst, State::COPY_DEST)] {
+                    match place {
+                        stream::CopyPlace::Sub(sub) => u.access(sub, state),
+                        stream::CopyPlace::Placed(p) => {
+                            if state == State::COPY_SOURCE {
+                                u.read_at(p.address, p.bytes);
+                            } else {
+                                u.write_at(p.address, p.bytes);
+                            }
+                            if let Some((id, info)) = o.resource_at(p.address) {
+                                u.whole(id, &info, state);
+                            }
+                        }
+                    }
+                }
+                None
+            }
             Call::CopyMemory { dst, src, bytes } => {
                 u.read_at(src, bytes);
                 u.write_at(dst, bytes);

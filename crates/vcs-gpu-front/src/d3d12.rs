@@ -1512,6 +1512,19 @@ impl<O: HostObjects> D3d12Commands<O> {
                 // SAFETY: as above.
                 unsafe { list.CopyResource(&d, &s) };
             }
+            Call::CopyTexture { dst, at, src, area } => {
+                let (d, d_side) = copy_place(host, o, dst, "texture copy destination")?;
+                let (s, s_side) = copy_place(host, o, src, "texture copy source")?;
+                let area = area.map(|b| D3D12_BOX { left: b.left, top: b.top, front: b.front, right: b.right, bottom: b.bottom, back: b.back });
+                // SAFETY: queries of resources the host keeps.
+                let (dd, sd) = unsafe { (d.GetDesc(), s.GetDesc()) };
+                vcs_gpu_back::d3d12::texture_copy_ok(d_side.side(&dd), at, s_side.side(&sd), area.as_ref()).map_err(Skip::Unsupported)?;
+                let (dl, sl) = (d_side.location(&d), s_side.location(&s));
+                // SAFETY: an open list; both locations borrow resources alive for the call
+                // and the list's run (the host keeps its textures and the card's copy of
+                // title memory).
+                unsafe { list.CopyTextureRegion(&raw const dl, at[0], at[1], at[2], &raw const sl, area.as_ref().map(std::ptr::from_ref)) };
+            }
             Call::CopyMemory { dst, src, bytes } => {
                 if bytes == 0 {
                     return Ok(());
@@ -1594,6 +1607,62 @@ impl<O: HostObjects> D3d12Commands<O> {
 
 pub mod compose;
 pub mod normalise;
+
+/// One side of a texture-region copy on the host: a subresource of the resource, or a
+/// footprint placed in it.
+enum PlaceSide {
+    Sub(u32),
+    Placed(D3D12_PLACED_SUBRESOURCE_FOOTPRINT),
+}
+
+impl PlaceSide {
+    /// The side as the copy check takes it, with `desc` the resource's description.
+    const fn side<'a>(&'a self, desc: &'a D3D12_RESOURCE_DESC) -> vcs_gpu_back::d3d12::CopySide<'a> {
+        match self {
+            Self::Sub(index) => vcs_gpu_back::d3d12::CopySide::Texture(desc, *index),
+            Self::Placed(f) => vcs_gpu_back::d3d12::CopySide::Placed(f.Offset, &f.Footprint),
+        }
+    }
+
+    /// The copy location of this side in `resource`, borrowing it (no reference taken:
+    /// the caller keeps `resource` alive while the location is used).
+    fn location(&self, resource: &ID3D12Resource) -> D3D12_TEXTURE_COPY_LOCATION {
+        let (kind, at) = match self {
+            Self::Sub(index) => (D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: *index }),
+            Self::Placed(f) => (D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *f }),
+        };
+        D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: a borrowed pointer in a `ManuallyDrop`, never released through it.
+            pResource: unsafe { std::mem::transmute_copy(resource) },
+            Type: kind,
+            Anonymous: at,
+        }
+    }
+}
+
+/// The host resource of a texture-region copy's side: a texture the host keeps, or the
+/// card's copy of the title memory a placed footprint lies in.
+fn copy_place<O: HostObjects>(host: &D3d12Host, o: &O, p: crate::stream::CopyPlace, what: &'static str) -> Result<(ID3D12Resource, PlaceSide), Skip> {
+    match p {
+        crate::stream::CopyPlace::Sub(sub) => Ok((host.resource(sub.resource).ok_or(Skip::Missing(what))?, PlaceSide::Sub(sub.index))),
+        crate::stream::CopyPlace::Placed(f) => {
+            let (buffer, offset) = o.locate(f.address, f.bytes.max(1)).ok_or(Skip::Missing("title memory on the card"))?;
+            Ok((
+                buffer,
+                PlaceSide::Placed(D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                    Offset: offset,
+                    Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                        Format: DXGI_FORMAT(f.format as i32),
+                        Width: f.width,
+                        Height: f.height,
+                        Depth: f.depth,
+                        RowPitch: f.row_pitch,
+                    },
+                }),
+            ))
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests;

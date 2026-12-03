@@ -25,7 +25,7 @@ use vcs_gpu_front::stream::{
 };
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use vcs_graph::{Call as Call0, Front, List, OpenId, Queue};
+use vcs_graph::{Call as Call0, Front, List, OpenId, Queue, Subresource};
 use vcs_res::object::{self, ALLOCATOR, E_INVALIDARG, HRESULT, Iid, LIST, Object, S_OK, Table, This, guid};
 
 use crate::memory::{self, MemType};
@@ -409,6 +409,58 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
 extern "system" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
     copy_resource(this, dst, src);
 }
+
+/// `D3D12_TEXTURE_COPY_LOCATION`: a resource, then a subresource index or a footprint
+/// placed in it (`Type` 0 or 1).
+#[repr(C)]
+struct CopyLocation {
+    resource: This,
+    kind: u32,
+    _pad: u32,
+    footprint: resource::PlacedFootprint,
+}
+const _: () = assert!(size_of::<CopyLocation>() == 48);
+
+/// A copy location as the stream carries it: a texture's subresource, or a footprint at
+/// its title address. `None` for a resource the device layer does not know, or a
+/// footprint whose bytes it cannot size.
+fn copy_place(at: *const CopyLocation) -> Option<stream::CopyPlace> {
+    // SAFETY: the title passes a location it holds for the call.
+    let l = unsafe { at.as_ref()? };
+    if l.kind == 0 {
+        // SAFETY: a subresource location's index overlays the footprint's first word.
+        let index = l.footprint.offset as u32;
+        return Some(stream::CopyPlace::Sub(Subresource::new(resource::id(l.resource)?.0, index)));
+    }
+    let f = &l.footprint;
+    Some(stream::CopyPlace::Placed(stream::Placed {
+        address: resource::address(l.resource).checked_add(f.offset)?,
+        bytes: resource::placed_bytes(f)?,
+        format: f.format,
+        width: f.width,
+        height: f.height,
+        depth: f.depth,
+        row_pitch: f.row_pitch,
+    }))
+}
+
+/// The console's `CopyTextureRegion` with copy flags (0x2a8; the PC form is an inline
+/// that passes flags 0): `src`, within `area` if given, to `dst` at texel (x, y, z). The
+/// flags are hints for the console's card (compression, metadata) a PC has no use for.
+extern "system" fn copy_texture_x(this: This, dst: *const CopyLocation, x: u32, y: u32, z: u32, src: *const CopyLocation, area: *const stream::CopyBox, _flags: u32) {
+    let (Some(dst), Some(src)) = (copy_place(dst), copy_place(src)) else {
+        if TEXTURE_COPIES_UNKNOWN.fetch_add(1, Ordering::Relaxed) == 0 {
+            tracing::warn!("a texture-region copy naming a resource the device does not know: dropped (counted at the end)");
+        }
+        return;
+    };
+    // SAFETY: null or a box the title holds for the call (`D3D12_BOX`, six words).
+    let area = unsafe { area.as_ref() }.copied();
+    put(this, &Call::CopyTexture { dst, at: [x, y, z], src, area });
+}
+
+/// Texture-region copies with a side the device layer does not know (dropped).
+pub static TEXTURE_COPIES_UNKNOWN: AtomicU32 = AtomicU32::new(0);
 
 extern "system" fn copy_memory(this: This, dst: u64, src: u64, bytes: u64, _flags: u32) {
     put(this, &Call::CopyMemory { dst, src, bytes });
@@ -912,6 +964,7 @@ const fn list_table() -> [*const (); 160] {
     f[0x248 / 8] = wait32 as *const ();
     f[0x250 / 8] = wait64 as *const ();
     f[0x280 / 8] = dispatch_x as *const ();
+    f[0x2a8 / 8] = copy_texture_x as *const ();
     f[0x2b0 / 8] = copy_resource_x as *const ();
     f[0x2d0 / 8] = write32_top as *const ();
     f[0x2d8 / 8] = write64_top as *const ();
@@ -1170,6 +1223,65 @@ mod tests {
         assert_eq!(calls[0], Call::CopyMemory { dst: d + 8, src: s + 16, bytes: 32 });
         assert_eq!(calls[1], Call::CopyMemory { dst: d, src: s, bytes: 256 });
         assert_eq!(calls[2], Call::CopyMemory { dst: d, src: s, bytes: 256 });
+    }
+
+    /// A committed 64x64 RGBA texture with 3 mips that the card may write.
+    fn texture_of() -> This {
+        let props = resource::HeapProperties { kind: 1, ..Default::default() };
+        let d = resource::ResourceDesc {
+            dimension: 3,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array_size: 1,
+            mip_levels: 3,
+            format: 28,
+            sample_count: 1,
+            sample_quality: 0,
+            layout: 0,
+            flags: 0x4,
+        };
+        let mut t = std::ptr::null();
+        let made = resource::create_committed(std::ptr::null(), &props, 0, &d, 0, std::ptr::null(), &resource::RESOURCE_IIDS[0], &mut t);
+        assert_eq!(made, S_OK);
+        t
+    }
+
+    /// The console's texture-region copy (0x2a8, which its plain `CopyTextureRegion`
+    /// calls with flags 0) reaches the stream: a subresource side as the texture's
+    /// subresource, a placed side at its title address with the bytes its rows cover, the
+    /// box when one is given. Unanswered, every such copy was dropped.
+    #[test]
+    fn texture_region_copies_reach_the_stream() {
+        let (tex, buf) = (texture_of(), buffer_of(0x1_0000));
+        let t = resource::id(tex).expect("a texture the device knows").0;
+        let b = resource::address(buf);
+        let at = |resource, kind, footprint| CopyLocation { resource, kind, _pad: 0, footprint };
+        let foot = resource::PlacedFootprint { offset: 0x200, format: 28, width: 16, height: 8, depth: 1, row_pitch: 256 };
+        let sub = |index: u64| resource::PlacedFootprint { offset: index, format: 0, width: 0, height: 0, depth: 0, row_pitch: 0 };
+        let (up, mip1) = (at(buf, 1, foot), at(tex, 0, sub(1)));
+        let area = stream::CopyBox { left: 0, top: 0, front: 0, right: 16, bottom: 8, back: 1 };
+        let l = new_list(0);
+        type CopyX = extern "system" fn(This, *const CopyLocation, u32, u32, u32, *const CopyLocation, *const stream::CopyBox, u32);
+        call::<CopyX>(l, 0x2a8)(l, &mip1, 8, 4, 0, &up, &area, 0);
+        call::<CopyX>(l, 0x2a8)(l, &up, 0, 0, 0, &mip1, std::ptr::null(), 0);
+        let placed = stream::CopyPlace::Placed(stream::Placed {
+            address: b + 0x200,
+            bytes: 256 * 7 + 16 * 4,
+            format: 28,
+            width: 16,
+            height: 8,
+            depth: 1,
+            row_pitch: 256,
+        });
+        let mip = stream::CopyPlace::Sub(Subresource::new(t, 1));
+        assert_eq!(
+            calls_of(l),
+            vec![
+                Call::CopyTexture { dst: mip, at: [8, 4, 0], src: placed, area: Some(area) },
+                Call::CopyTexture { dst: placed, at: [0; 3], src: mip, area: None },
+            ]
+        );
     }
 
     /// Top- and bottom-of-pipe syncs reach the stream as flushes whose actions the work

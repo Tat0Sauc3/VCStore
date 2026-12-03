@@ -144,7 +144,7 @@ pub const fn kind(op: &Call) -> &'static str {
         Call::Dispatch { .. } | Call::DispatchX { .. } => "dispatch",
         Call::DispatchMesh { .. } | Call::DispatchMeshX { .. } => "mesh",
         Call::ExecuteIndirect { .. } => "indirect",
-        Call::CopyBuffer { .. } | Call::CopyResource { .. } | Call::CopyMemory { .. } => "copy",
+        Call::CopyBuffer { .. } | Call::CopyResource { .. } | Call::CopyTexture { .. } | Call::CopyMemory { .. } => "copy",
         Call::FillMemory { .. } => "fill",
         Call::ClearTarget { .. } | Call::ClearDepth { .. } => "clear",
         _ => "other",

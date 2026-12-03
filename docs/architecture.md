@@ -161,7 +161,8 @@ New in VCStore.
 - Page pools (64 KiB or 2 MiB pages) and the queues' page-mapping copies from them, checked as the console checks them and made with the HLE's page aliasing, so `mem` sees each destination page as a view of the pool page's physical memory (made when called, not yet at their place on the queue)
 - Lists answer to the console's own ids of the later list versions.
 - List calls go to `vcs-gpu-front`'s stream; lists executed before their close go as open lists with their kickoffs and close.
-- Not yet: unordered-access counters, descriptor tables, counted occlusion and per-query timestamps, texture copies, bundles.
+- Texture-region copies (the console's form with copy flags, which its plain one calls): a texture side as its subresource, a placed side at its title address with the bytes its rows cover; the host copies between its textures and the card's copy of title memory, and skips (with the reason) a side it keeps no texture for, a footprint at the console's 256-byte placement where D3D12 asks 512, or a region D3D12 would refuse.
+- Not yet: unordered-access counters, descriptor tables, counted occlusion and per-query timestamps, texture-region copies into or out of textures the card only reads, bundles.
 - A method not written or an interface not answered to is logged once (with its name when a local names file, kept outside the repository, gives it), counted, and listed with its count at the end of the run, however it ends.
 - Tested on the CPU.
 

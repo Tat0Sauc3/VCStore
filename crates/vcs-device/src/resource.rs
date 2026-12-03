@@ -1073,6 +1073,15 @@ fn subresource(d: &ResourceDesc, index: u32) -> Option<(PlacedFootprint, u32, u6
     Some((footprint, u32::try_from(height / bh).ok()?, row_size))
 }
 
+/// The bytes a footprint placed in a buffer covers: from its offset to the end of its
+/// last row (`None` for a format with no element or a size that overflows).
+pub fn placed_bytes(f: &PlacedFootprint) -> Option<u64> {
+    let (bytes, bw, bh) = element(f.format)?;
+    let rows = u64::from(f.height).div_ceil(bh) * u64::from(f.depth.max(1));
+    let row = u64::from(f.width).div_ceil(bw).checked_mul(bytes)?;
+    u64::from(f.row_pitch).checked_mul(rows.checked_sub(1)?)?.checked_add(row)
+}
+
 /// Subresources `first..first + count` of a resource laid out one after another in a
 /// buffer from `base`, as the console's copyable footprints give them: rows at a 256-byte
 /// pitch, each subresource at the next multiple of 256 bytes past `base`, the total the

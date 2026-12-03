@@ -212,6 +212,116 @@ fn copies_fills_and_clears_reach_the_card() {
     assert_eq!(&pixel[..4], &[255, 0, 0, 255]);
 }
 
+/// A texture-region copy from title memory into a texture the host keeps, and from it
+/// back into title memory elsewhere, lands each texel where it was; a footprint at the
+/// console's 256-byte placement, which D3D12 refuses, is skipped with its reason.
+#[test]
+fn texture_region_copies_go_through_title_memory() {
+    use crate::stream::{CopyBox, CopyPlace, Placed};
+    use vcs_gpu_back::{TitleResourceDesc, TitleResources};
+    let Some((device, _one)) = device() else { return };
+    let rig = Rig::new(device.clone());
+    let memory = buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory");
+    let commands = D3d12Commands::new(Objects { memory: memory.clone(), root: None, pipeline: None, binding: None });
+    let desc = TitleResourceDesc { dimension: 3, width: 32, height: 16, depth_or_array_size: 1, mip_levels: 2, format: 28, sample_count: 1, flags: 0x4, layout: 0, address: 0 };
+    rig.host.created(ResourceId(9), &desc).expect("made");
+    // 16 x 8 texels, one word each, at a 256-byte pitch.
+    let texel = |x: u32, y: u32| 0x0100_0000 * (y + 1) + x;
+    let mut words = vec![0u32; 64 * 8];
+    for y in 0..8 {
+        for x in 0..16 {
+            words[(y * 64 + x) as usize] = texel(x, y);
+        }
+    }
+    put_on_card(&rig, &memory, 0x200, &words);
+    let placed = |address| CopyPlace::Placed(Placed { address, bytes: 256 * 7 + 64, format: 28, width: 16, height: 8, depth: 1, row_pitch: 256 });
+    let mip1 = CopyPlace::Sub(Subresource::new(9, 1));
+    let rec = |op: Call| {
+        let w = work(None, State::default(), op);
+        let mut out = Ok(());
+        rig.run(|r| out = commands.record(&rig.host, r, &w, &[], &mut Vec::new()));
+        out
+    };
+    // Into mip 1 (16 x 8) whole, then its left half back out at 0x1000.
+    rec(Call::CopyTexture { dst: mip1, at: [0; 3], src: placed(BASE + 0x200), area: None }).expect("an upload");
+    let half = CopyBox { left: 0, top: 0, front: 0, right: 8, bottom: 8, back: 1 };
+    rec(Call::CopyTexture { dst: placed(BASE + 0x1000), at: [0; 3], src: mip1, area: Some(half) }).expect("a read-back");
+    let back = rig.read_buffer(&memory, 0x1000, 256 * 8);
+    for y in 0..8u32 {
+        for x in 0..8u32 {
+            let at = (y * 256 + x * 4) as usize;
+            assert_eq!(u32::from_le_bytes(back[at..at + 4].try_into().unwrap()), texel(x, y), "texel ({x}, {y})");
+        }
+    }
+    let refused = rec(Call::CopyTexture { dst: mip1, at: [0; 3], src: placed(BASE + 0x100), area: None });
+    assert_eq!(refused, Err(Skip::Unsupported("a texture-region copy placed off the PC's 512-byte placement")));
+    let unknown = rec(Call::CopyTexture { dst: CopyPlace::Sub(Subresource::new(10, 0)), at: [0; 3], src: placed(BASE + 0x200), area: None });
+    assert_eq!(unknown, Err(Skip::Missing("texture copy destination")));
+}
+
+/// Blocks a card compressed into 64-bit texels and copied into a BC1 texture (one texel
+/// a block, as D3D12 reinterprets them) land block for block: uploaded into the
+/// uncompressed texture, copied across, and read back out of the compressed one.
+#[test]
+fn compressed_blocks_copy_into_a_compressed_texture() {
+    use crate::stream::{CopyPlace, Placed};
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_R32G32_UINT};
+    let Some((device, _one)) = device() else { return };
+    let rig = Rig::new(device.clone());
+    let memory = buffer(&device, LEN, D3D12_HEAP_TYPE_DEFAULT).expect("memory");
+    let commands = D3d12Commands::new(Objects { memory: memory.clone(), root: None, pipeline: None, binding: None });
+    let plain = |w: u32, format| {
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            Width: u64::from(w),
+            Height: w,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            Format: format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+        let mut r: Option<ID3D12Resource> = None;
+        // SAFETY: a plain texture in the common state.
+        unsafe { device.CreateCommittedResource(&raw const heap, D3D12_HEAP_FLAG_NONE, &raw const desc, D3D12_RESOURCE_STATE_COMMON, None, &raw mut r) }.expect("a texture");
+        r.expect("made")
+    };
+    let (blocks, bc1) = (plain(4, DXGI_FORMAT_R32G32_UINT), plain(16, DXGI_FORMAT_BC1_UNORM));
+    rig.host.register(ResourceId(11), &blocks, ResKind::Texture);
+    rig.host.register(ResourceId(12), &bc1, ResKind::Texture);
+    // 4 x 4 blocks of 8 bytes, a row of blocks 256 bytes apart.
+    let mut words = vec![0u32; 64 * 4];
+    for row in 0..4u32 {
+        for i in 0..8u32 {
+            words[(row * 64 + i) as usize] = 0xB100_0000 | (row << 8) | i;
+        }
+    }
+    put_on_card(&rig, &memory, 0x200, &words);
+    let placed = |address, format| CopyPlace::Placed(Placed { address, bytes: 256 * 3 + 32, format, width: 4, height: 4, depth: 1, row_pitch: 256 });
+    let placed_bc = |address| CopyPlace::Placed(Placed { address, bytes: 256 * 3 + 32, format: DXGI_FORMAT_BC1_UNORM.0 as u32, width: 16, height: 16, depth: 1, row_pitch: 256 });
+    // Each copy after the transitions the graph makes for it (its accesses: the textures
+    // start common, a destination then a source): recorded alone, a texture left as a
+    // copy's destination is not a source for the next.
+    let rec = |moves: &[(u32, vcs_graph::State, vcs_graph::State)], op: Call| {
+        let w = work(None, State::default(), op);
+        let barriers: Vec<_> = moves.iter().map(|&(id, before, after)| sub_to(&rig, Subresource::new(id, 0), before, after)).collect();
+        rig.run(|r| {
+            rig.host.barriers(r, &barriers);
+            commands.record(&rig.host, r, &w, &[], &mut Vec::new()).expect("recorded");
+        });
+    };
+    let (common, dest, source) = (vcs_graph::State::COMMON, vcs_graph::State::COPY_DEST, vcs_graph::State::COPY_SOURCE);
+    rec(&[(11, common, dest)], Call::CopyTexture { dst: CopyPlace::Sub(Subresource::new(11, 0)), at: [0; 3], src: placed(BASE + 0x200, DXGI_FORMAT_R32G32_UINT.0 as u32), area: None });
+    rec(&[(11, dest, source), (12, common, dest)], Call::CopyTexture { dst: CopyPlace::Sub(Subresource::new(12, 0)), at: [0; 3], src: CopyPlace::Sub(Subresource::new(11, 0)), area: None });
+    rec(&[(12, dest, source)], Call::CopyTexture { dst: placed_bc(BASE + 0x1000), at: [0; 3], src: CopyPlace::Sub(Subresource::new(12, 0)), area: None });
+    let back = rig.read_buffer(&memory, 0x1000, 256 * 4);
+    for row in 0..4usize {
+        let got: Vec<u32> = back[row * 256..row * 256 + 32].chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
+        assert_eq!(got, words[row * 64..row * 64 + 8], "row of blocks {row}");
+    }
+}
+
 /// The first pixel row of a 16 x 16 RGBA8 texture in the render-target state.
 fn read_texture(rig: &Rig, rt: &ID3D12Resource, w: u32, h: u32) -> Vec<u8> {
     let pitch = 256u32;
@@ -1942,6 +2052,12 @@ fn a_composed_plane_is_what_the_capture_shows() {
 
 /// Plane 1 from `before` to `after`, as the graph's barriers are made on this host.
 fn plane_to(rig: &Rig, before: vcs_graph::State, after: vcs_graph::State) -> vcs_gpu_back::HostBarrier {
-    let b = vcs_graph::Barrier { target: vcs_graph::Target::Sub(Subresource::new(1, 0)), before, after };
+    sub_to(rig, Subresource::new(1, 0), before, after)
+}
+
+/// Texture sub-resource `sub` from `before` to `after`, as the graph's barriers are made
+/// on this host.
+fn sub_to(rig: &Rig, sub: Subresource, before: vcs_graph::State, after: vcs_graph::State) -> vcs_gpu_back::HostBarrier {
+    let b = vcs_graph::Barrier { target: vcs_graph::Target::Sub(sub), before, after };
     vcs_gpu_back::barrier::translate(rig.host.model(), &b, ResKind::Texture, HostKind::Direct)
 }
