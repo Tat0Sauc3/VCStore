@@ -244,21 +244,10 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     }
     let access = Access::from_code(record.ExceptionInformation[0]);
     let at = record.ExceptionInformation[1];
-    // A change of mapping that begins after the gap was looked at may take the page away
-    // before the OS is asked: the page is closed and no guard of ours, though the title
-    // never gave it up. Looked at again then, so its gap is waited out.
-    let mut answer = Answer::NotOurs;
-    for _ in 0..64 {
-        let opened = gap::opened();
-        if matches!(gap::wait_out(at), Seen::Waited) {
-            counted(0);
-            return CONTINUE_EXECUTION;
-        }
-        answer = respond(at as u64, access, &mut |_| {});
-        if answer != Answer::NotOurs || gap::opened() == opened {
-            break;
-        }
-    }
+    let Some(answer) = gap_then_guards(at, access, &mut |_| {}) else {
+        counted(0);
+        return CONTINUE_EXECUTION;
+    };
     match answer {
         Answer::Guard { read_only } => {
             counted(if read_only { 1 } else { 2 });
@@ -287,6 +276,40 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
             CONTINUE_SEARCH
         }
     }
+}
+
+/// The look [`gap_then_guards`] is about to take (tests open a change of mapping there).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Turn {
+    /// The look for a gap over the address.
+    Gap,
+    /// The looks at the guards ([`respond`]).
+    Guards,
+}
+
+/// A fault at `at`: waited out if a change of mapping covers it (`None`: make the access
+/// again), else answered by the guards ([`respond`]).
+///
+/// A change of mapping that begins after the gap was looked at may take the page away
+/// before the OS is asked: the page is closed and no guard of ours, though the title
+/// never gave it up. Looked at again then, so its gap is waited out (or the page, back,
+/// lets the access be made again). `between` runs before each look (tests put the
+/// change there).
+fn gap_then_guards(at: usize, access: Access, between: &mut dyn FnMut(Turn)) -> Option<Answer> {
+    let mut answer = Answer::NotOurs;
+    for _ in 0..64 {
+        let opened = gap::opened();
+        between(Turn::Gap);
+        if matches!(gap::wait_out(at), Seen::Waited) {
+            return None;
+        }
+        between(Turn::Guards);
+        answer = respond(at as u64, access, &mut |_| {});
+        if answer != Answer::NotOurs || gap::opened() == opened {
+            break;
+        }
+    }
+    Some(answer)
 }
 
 /// The look [`respond`] is about to take (tests make the core's changes there).
@@ -605,6 +628,56 @@ mod tests {
         let mut os = os.expect("the change ended");
         os.set_guard(span, Guard::Open);
         os.forget(span);
+        free_page(page);
+    }
+
+    /// #86: a change of mapping opens on another thread after the handler looked for a
+    /// gap and before it looks at the guards, and takes the page away (closed, no guard of
+    /// ours). The guards say "not ours"; the change began during the looks, so they are
+    /// taken again, after the change has ended and the page is back: the access is made
+    /// again. Looked at once, as before #85, the fault was passed on as the title's.
+    #[test]
+    fn a_remap_opened_between_the_gap_and_the_guards_is_still_ours() {
+        use std::sync::mpsc;
+
+        use windows_sys::Win32::System::Memory::{PAGE_NOACCESS, PAGE_READWRITE};
+
+        use super::{Access, Answer, Turn, gap_then_guards, protect, protection_now};
+        use crate::win::gap::Gap;
+
+        let _one = crate::win::tests::faulting();
+        let page = fresh_page();
+        let (told, heard) = mpsc::channel();
+        let (end, ended) = mpsc::channel::<()>();
+        let (mut ended, mut change) = (Some(ended), None);
+        let mut turns = Vec::new();
+        let answer = gap_then_guards(page as usize + 0x10, Access::Write, &mut |turn| {
+            turns.push(turn);
+            match (turns.len(), turn) {
+                // Between the two looks: the HLE's change begins and takes the page away.
+                (2, Turn::Guards) => {
+                    let (told, ended) = (told.clone(), ended.take().unwrap());
+                    change = Some(std::thread::spawn(move || {
+                        let gap = Gap::open(vec![(page as usize, 0x1000)]);
+                        assert!(protect(page, 0x1000, PAGE_NOACCESS));
+                        told.send(()).unwrap();
+                        ended.recv().unwrap();
+                        assert!(protect(page, 0x1000, PAGE_READWRITE));
+                        drop(gap);
+                    }));
+                    heard.recv().unwrap();
+                }
+                // Before the gap is looked at again, the change ends with the page back.
+                (3, Turn::Gap) => {
+                    end.send(()).unwrap();
+                    change.take().unwrap().join().unwrap();
+                }
+                _ => {}
+            }
+        });
+        assert_eq!(answer, Some(Answer::Again), "made again, not passed on as the title's");
+        assert_eq!(turns, [Turn::Gap, Turn::Guards, Turn::Gap, Turn::Guards]);
+        assert_eq!(protection_now(page), Some(PAGE_READWRITE));
         free_page(page);
     }
 
