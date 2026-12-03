@@ -149,6 +149,18 @@ at 20 s (run `20261203-121011`), all 3,195 were on title buffers. Title buffers 
 it (`barrier::title_memory_between`), so these are dropped as expected and no longer
 warned of. No barrier named a texture that was released, refused or never told.
 
+### Card writes and the title's GPU page protection (2026-12-03)
+
+Card writes are now cut where the title maps a view GPU-read-only or not GPU-visible
+(#139). In the opening sequence to 150 s, A pressed at 20 s (run `20261203-135043`), no
+declared write reached such a view (`gpu_barred_bytes=0`), so the cut changes nothing
+there yet. With `VCSTORE_MEM_SKIP_UNCACHED_COMPARE=1` in the same run, 1,724 landings were
+not read back to compare. With the switch off (run `20261203-140612`) nothing was cut or
+left uncompared either. Slow landings were 24 with the switch and 19 without, so they are
+not the switch's doing. The boot without the switch and a boot of main (run
+`20261203-134622`) both ended when the title crashed, at 131 s and 112 s (#132), so
+frame counts are not compared. The switch stays off until measured with A/B phases.
+
 ## Boot history
 
 Each boot of a title stopped somewhere; the PR that fixed it is named.

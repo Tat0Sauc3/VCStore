@@ -36,6 +36,7 @@ grep -rhoE '"VCSTORE_[A-Z0-9_]+"' crates --include=*.rs | sort -u
 
 - `VCSTORE_CAPTURE_EVERY_S` — off. Save a frame capture every N seconds into the run's `frames\`, at most 200 (`vcstore/src/capture.rs`).
 - `VCSTORE_MEM_CHECK_EVERY` — off. Every N submissions, read back what the card holds fresh and compare it with title memory, logging the first difference (`vcstore/src/core.rs`).
+- `VCSTORE_MEM_SKIP_UNCACHED_COMPARE` — off. `1`: a landing of many runs does not read the title's bytes back to compare through a write-combined or uncached view (#139); one insert per run there instead (`vcstore/src/core.rs`).
 
 ## Memory model, graph and back end
 

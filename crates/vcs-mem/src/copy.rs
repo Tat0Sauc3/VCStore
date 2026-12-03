@@ -570,7 +570,11 @@ impl<T: TitleMemory, C: CardMemory> Mem for AlwaysCopy<T, C> {
         }
         let mut writes = Vec::new();
         for &span in &sub.writes {
-            writes.extend(self.space.resolve(span)?);
+            // Not where the title maps the GPU without write (#139): the console's card
+            // cannot write there.
+            for (va, phys) in self.space.resolve(span)? {
+                writes.extend(crate::classed::gpu_writable(&self.attrs, va, phys).0);
+            }
         }
         let mut labels = Vec::new();
         for label in &sub.labels {
