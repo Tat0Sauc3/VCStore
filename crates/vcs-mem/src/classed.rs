@@ -2397,6 +2397,10 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> Mem for ClassMem<T, C, O> {
         self.ranges.book().counters()
     }
 
+    fn census(&self) -> Option<crate::census::Census> {
+        Some(crate::census::take(self.ranges.book(), &self.space))
+    }
+
     fn fault(&mut self, at: Addr, write: bool) -> Result<bool, MemError> {
         Self::fault(self, at, write)
     }

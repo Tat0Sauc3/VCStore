@@ -473,6 +473,11 @@ pub trait Mem {
     /// Per-class counters since the start.
     fn counters(&self) -> ClassCounters;
 
+    /// The class census ([`crate::census`]): a `mem` that keeps no classes has none.
+    fn census(&self) -> Option<crate::census::Census> {
+        None
+    }
+
     // --- Faults -------------------------------------------------------------------------
 
     /// The title's CPU faulted at `at` (`write`: on a write) on one of `mem`'s guards:
