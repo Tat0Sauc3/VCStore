@@ -545,6 +545,73 @@ fn texture_region_copies_name_their_rows_and_sub_resources() {
     );
 }
 
+/// A texture written by one texture-region copy and read by the next is moved from
+/// the copy-destination state to the copy-source state between them: the graph's states
+/// make that transition, so the host's copy never reads a sub-resource left as a
+/// destination.
+#[test]
+fn a_texture_copied_into_then_out_of_goes_from_destination_to_source() {
+    use vcs_gpu_front::stream::{CopyPlace, Placed};
+    use vcs_graph::states::summarize;
+    use vcs_graph::{Barrier, Target};
+    let o = objects();
+    let placed = |address| {
+        CopyPlace::Placed(Placed {
+            address,
+            bytes: 0x300,
+            format: 28,
+            width: 16,
+            height: 4,
+            depth: 1,
+            row_pitch: 256,
+        })
+    };
+    let (a, b) = (Subresource::new(7, 0), Subresource::new(7, 1));
+    let s = stream_of(&[
+        Call::CopyTexture {
+            dst: CopyPlace::Sub(a),
+            at: [0; 3],
+            src: placed(0x60_0100),
+            area: None,
+        },
+        Call::CopyTexture {
+            dst: CopyPlace::Sub(b),
+            at: [0; 3],
+            src: CopyPlace::Sub(a),
+            area: None,
+        },
+        Call::CopyTexture {
+            dst: placed(0x40_0200),
+            at: [0; 3],
+            src: CopyPlace::Sub(b),
+            area: None,
+        },
+    ]);
+    let built = build(&s, &o);
+    assert_eq!(works(&built.list).len(), 3, "copies are works");
+    let states = summarize(&built.list);
+    let inside: Vec<Barrier> = states.internal.iter().map(|&(_, b)| b).filter(|b| matches!(b.target, Target::Sub(s) if s.resource == a.resource)).collect();
+    assert_eq!(
+        inside,
+        vec![
+            Barrier {
+                target: Target::Sub(a),
+                before: State::COPY_DEST,
+                after: State::COPY_SOURCE
+            },
+            Barrier {
+                target: Target::Sub(b),
+                before: State::COPY_DEST,
+                after: State::COPY_SOURCE
+            },
+        ]
+    );
+    for sub in [a, b] {
+        assert!(states.entry.contains(&Access::new(sub, State::COPY_DEST)), "{sub:?} enters as a destination");
+        assert!(states.exit.contains(&Access::new(sub, State::COPY_SOURCE)), "{sub:?} leaves as a source");
+    }
+}
+
 #[test]
 fn copies_fills_and_clears_name_their_bytes() {
     let o = objects();

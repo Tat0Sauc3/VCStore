@@ -300,13 +300,21 @@ fn compressed_blocks_copy_into_a_compressed_texture() {
     put_on_card(&rig, &memory, 0x200, &words);
     let placed = |address, format| CopyPlace::Placed(Placed { address, bytes: 256 * 3 + 32, format, width: 4, height: 4, depth: 1, row_pitch: 256 });
     let placed_bc = |address| CopyPlace::Placed(Placed { address, bytes: 256 * 3 + 32, format: DXGI_FORMAT_BC1_UNORM.0 as u32, width: 16, height: 16, depth: 1, row_pitch: 256 });
-    let rec = |op: Call| {
+    // Each copy after the transitions the graph makes for it (its accesses: the textures
+    // start common, a destination then a source): recorded alone, a texture left as a
+    // copy's destination is not a source for the next.
+    let rec = |moves: &[(u32, vcs_graph::State, vcs_graph::State)], op: Call| {
         let w = work(None, State::default(), op);
-        rig.run(|r| commands.record(&rig.host, r, &w, &[], &mut Vec::new()).expect("recorded"));
+        let barriers: Vec<_> = moves.iter().map(|&(id, before, after)| sub_to(&rig, Subresource::new(id, 0), before, after)).collect();
+        rig.run(|r| {
+            rig.host.barriers(r, &barriers);
+            commands.record(&rig.host, r, &w, &[], &mut Vec::new()).expect("recorded");
+        });
     };
-    rec(Call::CopyTexture { dst: CopyPlace::Sub(Subresource::new(11, 0)), at: [0; 3], src: placed(BASE + 0x200, DXGI_FORMAT_R32G32_UINT.0 as u32), area: None });
-    rec(Call::CopyTexture { dst: CopyPlace::Sub(Subresource::new(12, 0)), at: [0; 3], src: CopyPlace::Sub(Subresource::new(11, 0)), area: None });
-    rec(Call::CopyTexture { dst: placed_bc(BASE + 0x1000), at: [0; 3], src: CopyPlace::Sub(Subresource::new(12, 0)), area: None });
+    let (common, dest, source) = (vcs_graph::State::COMMON, vcs_graph::State::COPY_DEST, vcs_graph::State::COPY_SOURCE);
+    rec(&[(11, common, dest)], Call::CopyTexture { dst: CopyPlace::Sub(Subresource::new(11, 0)), at: [0; 3], src: placed(BASE + 0x200, DXGI_FORMAT_R32G32_UINT.0 as u32), area: None });
+    rec(&[(11, dest, source), (12, common, dest)], Call::CopyTexture { dst: CopyPlace::Sub(Subresource::new(12, 0)), at: [0; 3], src: CopyPlace::Sub(Subresource::new(11, 0)), area: None });
+    rec(&[(12, dest, source)], Call::CopyTexture { dst: placed_bc(BASE + 0x1000), at: [0; 3], src: CopyPlace::Sub(Subresource::new(12, 0)), area: None });
     let back = rig.read_buffer(&memory, 0x1000, 256 * 4);
     for row in 0..4usize {
         let got: Vec<u32> = back[row * 256..row * 256 + 32].chunks(4).map(|c| u32::from_le_bytes(c.try_into().unwrap())).collect();
@@ -2044,6 +2052,12 @@ fn a_composed_plane_is_what_the_capture_shows() {
 
 /// Plane 1 from `before` to `after`, as the graph's barriers are made on this host.
 fn plane_to(rig: &Rig, before: vcs_graph::State, after: vcs_graph::State) -> vcs_gpu_back::HostBarrier {
-    let b = vcs_graph::Barrier { target: vcs_graph::Target::Sub(Subresource::new(1, 0)), before, after };
+    sub_to(rig, Subresource::new(1, 0), before, after)
+}
+
+/// Texture sub-resource `sub` from `before` to `after`, as the graph's barriers are made
+/// on this host.
+fn sub_to(rig: &Rig, sub: Subresource, before: vcs_graph::State, after: vcs_graph::State) -> vcs_gpu_back::HostBarrier {
+    let b = vcs_graph::Barrier { target: vcs_graph::Target::Sub(sub), before, after };
     vcs_gpu_back::barrier::translate(rig.host.model(), &b, ResKind::Texture, HostKind::Direct)
 }
