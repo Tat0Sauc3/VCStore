@@ -714,7 +714,8 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 m.remove(p);
             }
         }
-        let written = self.write_title_parts(over, &buf, parts);
+        // `buf` is the card's whole copy now.
+        let written = self.write_title_parts(None, over, &buf, parts);
         self.buffers.give(buf);
         written?;
         self.ranges.book_mut().note_copy_out_parts(phys.backing, parts, t.elapsed().as_nanos() as u64);
@@ -1462,7 +1463,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
                 m.remove(p);
             }
         }
-        let written = self.write_title_parts(over, &buf, parts);
+        let written = self.write_title_parts(Some(fence), over, &buf, parts);
         self.buffers.give(buf);
         for key in keys_in_order(backing, parts) {
             self.apply_guard(key);
@@ -1477,7 +1478,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     /// [`write_title`](Self::write_title) of the runs `parts` of `over` (`buf` holds
     /// `over`'s bytes), once per physical byte through the views that show it; the runs
     /// go to the title side together. Every run is tried; the first error is returned.
-    fn write_title_parts(&mut self, over: PhysSpan, buf: &[u8], parts: &[Span]) -> Result<(), MemError> {
+    fn write_title_parts(&mut self, fence: Option<Fence>, over: PhysSpan, buf: &[u8], parts: &[Span]) -> Result<(), MemError> {
         let views = self.space.views_of(over);
         let mut runs: Vec<(Addr, PhysSpan, &[u8])> = Vec::with_capacity(parts.len());
         for (va, piece, shown) in shown_once(&views) {
@@ -1511,7 +1512,7 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
             }
         }
         let same = if merged.len() > 1 && self.cfg.fresh_by_compare {
-            self.same_as_card(over, buf, landed, merged.len())
+            self.same_as_card(fence, over, buf, landed, merged.len())
         } else {
             None
         };
@@ -1542,11 +1543,18 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
     /// Bytes a later write in flight or bytes left on the card cover are left out (the
     /// card's copy there is not `buf`, or will not be).
     ///
+    /// `fence` is the landing's submission when `buf` is its read-back (`None`: `buf` is
+    /// the card's whole copy now). A card whose read-back is not whole (it brought back
+    /// only the changed bytes: `buf` holds nothing between the runs) is asked which bytes
+    /// equal the title's instead ([`CardMemory::same_as`]); the bytes it cannot vouch for
+    /// are left out.
+    ///
     /// `None` (one insert per run instead) when the sides carry no bytes, no one view
     /// shows all of `over`, the read fails, the gaps are more than [`COMPARE_GAPS`] times
-    /// the runs' bytes (the read would cost more than it saves), or the parts would be no
-    /// fewer than the `runs` merged runs.
-    fn same_as_card(&mut self, over: PhysSpan, buf: &[u8], landed: u64, runs: usize) -> Option<Vec<Span>> {
+    /// the runs' bytes (the read would cost more than it saves), the parts would be no
+    /// fewer than the `runs` merged runs, or the read-back is not whole and the card
+    /// cannot tell.
+    fn same_as_card(&mut self, fence: Option<Fence>, over: PhysSpan, buf: &[u8], landed: u64, runs: usize) -> Option<Vec<Span>> {
         const CHUNK: usize = 64;
         let len = over.span.len();
         if buf.len() as u64 != len || len == 0 || len - landed.min(len) > COMPARE_GAPS * landed {
@@ -1569,6 +1577,22 @@ impl<T: TitleMemory, C: CardMemory, O: Guards> ClassMem<T, C, O> {
         }
         for s in self.on_card_parts(over) {
             not.insert(s, ());
+        }
+        if let Some(fence) = fence.filter(|_| !self.card.read_back_is_whole()) {
+            let same = self.card.same_as(fence, over, &title)?;
+            let mut said: RangeMap<()> = RangeMap::new();
+            for s in same {
+                said.insert(s, ());
+            }
+            let differ = said.gaps(over.span);
+            if differ.len() >= runs {
+                return None;
+            }
+            for d in differ {
+                not.insert(d, ());
+            }
+            let same = not.gaps(over.span);
+            return (same.len() < runs).then_some(same);
         }
         let mut differ: Vec<Span> = Vec::new();
         for (k, (t, c)) in title.chunks(CHUNK).zip(buf.chunks(CHUNK)).enumerate() {
@@ -2859,6 +2883,59 @@ mod tests {
                 assert!(m.is_fresh(phys(0, 0xffe)), "from the first run to the end of the last");
             }
         }
+    }
+
+    /// As above, on a card that reads back only the bytes it changed (the device's card
+    /// finding the changes itself): the bytes between the runs are not in the read-back,
+    /// so the card says which equal the title's. A title store in flight that wrote zeros
+    /// there (the value such a read-back has between the runs) is not taken for the
+    /// card's; the rest is held fresh in a few inserts, not one per run.
+    #[test]
+    fn a_landing_read_back_in_part_is_compared_by_the_card() {
+        let mut m = FakeClassMem::fake(Config {
+            lazy_s: false,
+            ..Config::default()
+        });
+        m.card_mut().touch_stride = 2;
+        m.card_mut().changed_only = true;
+        let block = s(0x10 * P, 0x11 * P);
+        let buf = s(block.start, block.start + 0x1000);
+        m.reserve(block).unwrap();
+        m.section_created(1, P).unwrap();
+        m.map_view(block, 1, 0, Protection::READ_WRITE).unwrap();
+        m.set_attrs(
+            block,
+            Attrs {
+                gpu: GpuAccess::ReadWrite,
+                ..Attrs::default()
+            },
+        )
+        .unwrap();
+        m.cpu_write(buf, 100).unwrap();
+        m.submit_with_unnamed(
+            &Submission {
+                fence: Fence(1),
+                writes: vec![buf],
+                ..Submission::default()
+            },
+            &[buf],
+        )
+        .unwrap();
+        // Bytes 2..4, a run the card does not touch: the title stores zeros.
+        let phys = |a, b| PhysSpan::new(Backing::Section(1), s(a, b));
+        m.cpu_write(s(buf.start + 2, buf.start + 4), 200).unwrap();
+        m.title_mut().pages.write(phys(2, 4), &[0, 0]);
+        let before = m.stats();
+        m.retire(Fence(1)).unwrap();
+        let st = m.stats();
+        assert_eq!(st.bytes_out - before.bytes_out, 0x800, "every other two bytes landed");
+        assert_eq!(st.fresh_by_compare - before.fresh_by_compare, 1, "the card told");
+        assert!(!m.is_fresh(phys(2, 4)), "the title's store is not the card's");
+        assert!(m.is_fresh(phys(0, 2)) && m.is_fresh(phys(4, 0xffe)));
+        assert_eq!(st.fresh_inserts - before.fresh_inserts, 2, "around the title's store");
+        let mut got = [9u8; 2];
+        m.title_mut().pages.read(phys(2, 4), &mut got);
+        assert_eq!(got, [0, 0], "the title's store stays");
     }
 
     /// A card write into a section the title sees through `views` (each `(address,
