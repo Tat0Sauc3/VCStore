@@ -1443,6 +1443,7 @@ fn work(scheduler: &'static Scheduler) {
         if let Some(traced) = traced {
             traced.end(&job, &result);
         }
+        COUNTS.finished(u64::from(job.request.destination_size), result.is_ok());
         lanes = scheduler.lock();
         lanes.count(&job, started);
         lanes.finish(job, result);
@@ -1746,6 +1747,8 @@ fn close_lane(id: u64) {
         return;
     };
     lane.closed = true;
+    let unrun = lane.unsubmitted.iter().filter(|c| matches!(c, Command::Read(_))).count() + lane.reads.len();
+    COUNTS.dropped(unrun as u64);
     lane.unsubmitted.clear();
     lane.reads.clear();
     lane.statuses.clear(); // releases their arrays and fences
@@ -2222,6 +2225,9 @@ fn queue(this: QueueRef, command: Command) {
     let Some(lane) = lanes.lanes.get_mut(&id) else {
         return;
     };
+    if matches!(command, Command::Read(_)) {
+        COUNTS.enqueued();
+    }
     lane.unsubmitted.push(command);
     let auto = half_submits() || lane.auto_submit;
     if auto && lane.unsubmitted.len() >= (lane.capacity / 2).max(1) {
@@ -2422,17 +2428,17 @@ fn execute(request: &Request, landed: impl FnOnce()) -> Result<(), HRESULT> {
     // The console's order: zlib first, then BCPack.
     let source = if bc != 0 && options & ZLIB != 0 {
         let mut packed = Scratch::zeroed(request.intermediate_size as usize);
-        let n = inflate(&source, &mut packed).map_err(|hr| fail(hr, "zlib"))?;
+        let n = COUNTS.decode(|| inflate(&source, &mut packed)).map_err(|hr| fail(hr, "zlib"))?;
         packed.truncate(n);
         Held::Scratch(packed)
     } else {
         source
     };
     into_destination(request, size, |out| match tables {
-        Some(tables) => bcpack::decode(bc, &source, out, tables)
+        Some(tables) => COUNTS.decode(|| bcpack::decode(bc, &source, out, tables))
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
-        None => inflate(&source, out).map_err(|hr| fail(hr, "zlib")),
+        None => COUNTS.decode(|| inflate(&source, out)).map_err(|hr| fail(hr, "zlib")),
     })?;
     tracing::trace!(
         options = format_args!("{options:#x}"),
@@ -2763,6 +2769,111 @@ impl Drop for Scratch {
             });
         }
     }
+}
+
+/// The title's reads for the always-on 5 s line ([`summary`]).
+static COUNTS: Counts = Counts::new();
+
+/// Reads queued, finished (failed among them) with their bytes, dropped with a
+/// closed queue, and the inflating and unpacking they took: count and time, total
+/// and longest. Plain atomics, so a worker pays a few adds per read.
+struct Counts {
+    enqueued: AtomicU64,
+    completed: AtomicU64,
+    failed: AtomicU64,
+    bytes: AtomicU64,
+    dropped: AtomicU64,
+    decodes: AtomicU64,
+    decode_ns: AtomicU64,
+    decode_longest_ns: AtomicU64,
+    /// Since the start, for the reads still waiting or running.
+    enqueued_total: AtomicU64,
+    finished_total: AtomicU64,
+}
+
+/// Since the last [`summary`]: the reads the title enqueued, those finished,
+/// failed and their destination bytes; inflates and BCPack unpacks with their
+/// time, total and longest; the reads now pending (enqueued, not finished); and
+/// reads a closed queue dropped unrun.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Summary {
+    pub enqueued: u64,
+    pub completed: u64,
+    pub failed: u64,
+    pub bytes: u64,
+    pub decodes: u64,
+    pub decode_ms: u64,
+    pub decode_longest_us: u64,
+    pub pending: u64,
+    pub dropped: u64,
+}
+
+impl Counts {
+    const fn new() -> Self {
+        Self {
+            enqueued: AtomicU64::new(0),
+            completed: AtomicU64::new(0),
+            failed: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            decodes: AtomicU64::new(0),
+            decode_ns: AtomicU64::new(0),
+            decode_longest_ns: AtomicU64::new(0),
+            enqueued_total: AtomicU64::new(0),
+            finished_total: AtomicU64::new(0),
+        }
+    }
+
+    fn enqueued(&self) {
+        self.enqueued.fetch_add(1, Ordering::Relaxed);
+        self.enqueued_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn finished(&self, bytes: u64, ok: bool) {
+        self.completed.fetch_add(1, Ordering::Relaxed);
+        self.failed.fetch_add(u64::from(!ok), Ordering::Relaxed);
+        self.bytes.fetch_add(bytes, Ordering::Relaxed);
+        self.finished_total.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Reads a closed queue let go of without running them.
+    fn dropped(&self, reads: u64) {
+        self.dropped.fetch_add(reads, Ordering::Relaxed);
+        self.finished_total.fetch_add(reads, Ordering::Relaxed);
+    }
+
+    /// Runs one inflate or unpack and counts its time.
+    fn decode<T>(&self, f: impl FnOnce() -> T) -> T {
+        let started = std::time::Instant::now();
+        let out = f();
+        let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.decodes.fetch_add(1, Ordering::Relaxed);
+        self.decode_ns.fetch_add(ns, Ordering::Relaxed);
+        self.decode_longest_ns.fetch_max(ns, Ordering::Relaxed);
+        out
+    }
+
+    fn take(&self) -> Summary {
+        let take = |a: &AtomicU64| a.swap(0, Ordering::Relaxed);
+        let finished = self.finished_total.load(Ordering::Relaxed);
+        Summary {
+            enqueued: take(&self.enqueued),
+            completed: take(&self.completed),
+            failed: take(&self.failed),
+            bytes: take(&self.bytes),
+            decodes: take(&self.decodes),
+            decode_ms: take(&self.decode_ns) / 1_000_000,
+            decode_longest_us: take(&self.decode_longest_ns) / 1_000,
+            pending: self.enqueued_total.load(Ordering::Relaxed).saturating_sub(finished),
+            dropped: take(&self.dropped),
+        }
+    }
+}
+
+/// The title's DirectStorage reads since the last call, for the always-on
+/// 5 s line (#77). Cheap: a handful of atomic swaps, no lock.
+pub fn summary() -> Summary {
+    COUNTS.take()
 }
 
 /// Nanoseconds workers spent reading files, for the debug summary.
@@ -3243,6 +3354,56 @@ mod tests {
         void(queue, 0x30);
         assert_eq!(wait(array, 0), S_OK);
         assert_eq!(out, plain);
+    }
+
+    /// The 5 s line's counts (#77): reads enqueued and finished, failures,
+    /// bytes, decodes with their time and the longest, and pending reads; a
+    /// take starts the next 5 s from zero but keeps what is still pending.
+    #[test]
+    fn counts_sum_up_and_start_again() {
+        let counts = Counts::new();
+        counts.enqueued();
+        counts.enqueued();
+        counts.enqueued();
+        counts.finished(4096, true);
+        counts.finished(1000, false);
+        let five = counts.decode(|| {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            5
+        });
+        assert_eq!(five, 5, "a decode returns what it ran");
+        counts.decode(|| ());
+        let s = counts.take();
+        assert_eq!((s.enqueued, s.completed, s.failed, s.bytes), (3, 2, 1, 5096));
+        assert_eq!((s.decodes, s.pending, s.dropped), (2, 1, 0));
+        assert!(s.decode_longest_us >= 2_000, "the longest decode: {} us", s.decode_longest_us);
+        assert!(s.decode_ms >= 2);
+        let next = counts.take();
+        assert_eq!(next, Summary { pending: 1, ..Summary::default() }, "the pending read stays pending");
+        counts.dropped(1);
+        assert_eq!(counts.take(), Summary { dropped: 1, ..Summary::default() });
+    }
+
+    /// A read through a queue is counted enqueued and finished, and its
+    /// inflate as a decode. Other tests add to the same counts at the same
+    /// time, so only growth is checked.
+    #[test]
+    fn a_queued_zlib_read_is_counted() {
+        let load = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        let before = (load(&COUNTS.enqueued_total), load(&COUNTS.finished_total), load(&COUNTS.decodes));
+        let plain = pattern(70_000);
+        let packed = compress_zlib(&plain);
+        let (queue, array) = (new_queue(1), status_array(1));
+        let mut out = vec![0u8; plain.len()];
+        let r = request(ZLIB | MEMORY_SOURCE, out.as_mut_ptr().cast(), out.len(), packed.as_ptr().cast(), 0, packed.len());
+        enqueue(queue, &r);
+        enqueue_status(queue, array, 0);
+        void(queue, 0x30);
+        assert_eq!(wait(array, 0), S_OK);
+        assert_eq!(out, plain);
+        assert!(load(&COUNTS.enqueued_total) > before.0, "enqueued");
+        assert!(load(&COUNTS.finished_total) > before.1, "finished");
+        assert!(load(&COUNTS.decodes) > before.2, "inflated");
     }
 
     #[test]

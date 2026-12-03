@@ -101,6 +101,18 @@ Repeated boots of the same startup, with the same adapter and translation settin
   1,104 and 1,096 and loaded 681 and 691 (`20261203-092953`, `-093149`). The library grew from
   27 MB to 214 MB.
 
+### DirectStorage reads and decoding (2026-12-03)
+
+The `dstorage in the last 5 s` line (#77), RTX 3090 Ti, i9-12900KS, 24 workers,
+opening sequence to 155 s, A pressed at 20 s (run `20261203-102749`):
+
+- 708 to 19,410 reads enqueued per 5 s, up to 1,396 MiB. Every one finished; none failed.
+- Inflating and unpacking took at most 4.9 s of worker time per 5 s, about one worker
+  of 24; the longest single decode was 114 ms.
+- Pending was 0 at 22 of 26 lines, and at most 560 reads (cleared by the next line).
+  The workers keep up with the title's reads, so decoding in parallel (step 2 of #77)
+  has nothing to gain here.
+
 ## Boot history
 
 Each boot of a title stopped somewhere; the PR that fixed it is named.
