@@ -207,6 +207,14 @@ pub enum Call {
         dst: vcs_graph::ResourceId,
         src: vcs_graph::ResourceId,
     },
+    /// A texture region copied (`CopyTextureRegion`, and the console's form of it with
+    /// copy flags): `src` (within `area` if given) to `dst` at texel `at`.
+    CopyTexture {
+        dst: CopyPlace,
+        at: [u32; 3],
+        src: CopyPlace,
+        area: Option<CopyBox>,
+    },
     /// Bytes copied between two addresses of title memory.
     CopyMemory {
         dst: u64,
@@ -305,6 +313,7 @@ pub mod op {
     pub const DISPATCH_MESH_X: u16 = 26;
     pub const COPY_BUFFER: u16 = 30;
     pub const COPY_RESOURCE: u16 = 31;
+    pub const COPY_TEXTURE: u16 = 36;
     pub const COPY_MEMORY: u16 = 32;
     pub const FILL_MEMORY: u16 = 33;
     pub const CLEAR_TARGET: u16 = 34;
@@ -316,6 +325,68 @@ pub mod op {
     pub const WRITE_BOTTOM: u16 = 52;
     pub const WRITE_TOP: u16 = 53;
     pub const WRITE_END_OF_STAGE: u16 = 54;
+}
+
+/// One side of a texture-region copy: a texture's subresource, or a subresource laid out
+/// in title memory as the copyable footprints give it (rows `row_pitch` bytes apart from
+/// `address`; `bytes` from `address` to the end of the last row).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CopyPlace {
+    Sub(Subresource),
+    Placed(Placed),
+}
+
+/// A subresource's place in title memory (`D3D12_PLACED_SUBRESOURCE_FOOTPRINT`, with the
+/// buffer's address and offset added together).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Placed {
+    pub address: u64,
+    pub bytes: u64,
+    /// `DXGI_FORMAT`.
+    pub format: u32,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub row_pitch: u32,
+}
+
+/// The source region of a texture-region copy (`D3D12_BOX`): texels `[left, right)`,
+/// `[top, bottom)`, `[front, back)`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CopyBox {
+    pub left: u32,
+    pub top: u32,
+    pub front: u32,
+    pub right: u32,
+    pub bottom: u32,
+    pub back: u32,
+}
+
+fn put_place(p: &mut Put, c: &CopyPlace) {
+    match c {
+        CopyPlace::Sub(s) => {
+            p.u32(0).u32(s.resource.0).u32(s.index);
+        }
+        CopyPlace::Placed(f) => {
+            p.u32(1).u64(f.address).u64(f.bytes).u32(f.format).u32(f.width).u32(f.height).u32(f.depth).u32(f.row_pitch);
+        }
+    }
+}
+
+fn take_place(t: &mut Take<'_>) -> Result<CopyPlace, Short> {
+    Ok(match t.u32()? {
+        0 => CopyPlace::Sub(Subresource::new(t.u32()?, t.u32()?)),
+        _ => CopyPlace::Placed(Placed {
+            address: t.u64()?,
+            bytes: t.u64()?,
+            format: t.u32()?,
+            width: t.u32()?,
+            height: t.u32()?,
+            depth: t.u32()?,
+            row_pitch: t.u32()?,
+        }),
+    })
 }
 
 const fn bind_word(b: Bind) -> u32 {
@@ -478,6 +549,16 @@ pub fn put(stream: &mut Vec<u32>, call: &Call) {
         Call::CopyResource { dst, src } => {
             p.u32(dst.0).u32(src.0);
             op::COPY_RESOURCE
+        }
+        Call::CopyTexture { dst, at, src, area } => {
+            put_place(&mut p, dst);
+            p.u32(at[0]).u32(at[1]).u32(at[2]);
+            put_place(&mut p, src);
+            match area {
+                Some(b) => p.u32(1).u32(b.left).u32(b.top).u32(b.front).u32(b.right).u32(b.bottom).u32(b.back),
+                None => p.u32(0),
+            };
+            op::COPY_TEXTURE
         }
         Call::CopyMemory { dst, src, bytes } => {
             p.u64(*dst).u64(*src).u64(*bytes);
@@ -760,6 +841,22 @@ fn decode_one(code: u16, body: &[u32]) -> Result<Option<Call>, Short> {
             dst: vcs_graph::ResourceId(t.u32()?),
             src: vcs_graph::ResourceId(t.u32()?),
         },
+        op::COPY_TEXTURE => Call::CopyTexture {
+            dst: take_place(&mut t)?,
+            at: [t.u32()?, t.u32()?, t.u32()?],
+            src: take_place(&mut t)?,
+            area: match t.u32()? {
+                0 => None,
+                _ => Some(CopyBox {
+                    left: t.u32()?,
+                    top: t.u32()?,
+                    front: t.u32()?,
+                    right: t.u32()?,
+                    bottom: t.u32()?,
+                    back: t.u32()?,
+                }),
+            },
+        },
         op::COPY_MEMORY => Call::CopyMemory {
             dst: t.u64()?,
             src: t.u64()?,
@@ -957,6 +1054,34 @@ mod tests {
             Call::CopyResource {
                 dst: ResourceId(5),
                 src: ResourceId(6),
+            },
+            Call::CopyTexture {
+                dst: CopyPlace::Sub(Subresource::new(5, 3)),
+                at: [16, 8, 0],
+                src: CopyPlace::Placed(Placed {
+                    address: 1 << 34,
+                    bytes: 0x1_0040,
+                    format: 28,
+                    width: 64,
+                    height: 64,
+                    depth: 1,
+                    row_pitch: 256,
+                }),
+                area: Some(CopyBox { left: 0, top: 0, front: 0, right: 32, bottom: 16, back: 1 }),
+            },
+            Call::CopyTexture {
+                dst: CopyPlace::Placed(Placed {
+                    address: 0x9000,
+                    bytes: 1024,
+                    format: 71,
+                    width: 16,
+                    height: 16,
+                    depth: 1,
+                    row_pitch: 256,
+                }),
+                at: [0, 0, 0],
+                src: CopyPlace::Sub(Subresource::new(7, 0)),
+                area: None,
             },
             Call::CopyMemory {
                 dst: 0x5000,

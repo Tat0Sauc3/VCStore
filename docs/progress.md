@@ -219,6 +219,20 @@ Ends of run, in MiB:
   again and again: 117 GiB watched and 62 GiB copied in over 300 s. Moving S to a class
   that is not watched is worth more than either fast class.
 
+### Texture-region copies (2026-12-03)
+
+The command list's 0x2a8, the console's texture-region copy with flags (its plain
+`CopyTextureRegion` calls it with flags 0), is answered now (#151); before, every such
+copy was dropped (1,455 calls in a 300 s opening boot of main, run `20261203-154015`).
+In the opening the copies are all between textures: blocks a card compressed, written as
+64- or 128-bit texels, copied into BC1 and BC3 textures, which D3D12 copies one texel a
+block. With the branch (run `20261203-155635`, same scene and timing), 96 copies were
+still refused for their formats and none named a texture with no host copy; the title
+did not crash. One boot each, 3.7 and 3.3 fps average (0.2 at the 1% and 0.1% lows), so
+frames are not compared. A copy into a texture the card only reads lands in its host
+copy, not in title memory: the copy stays until the title writes those bytes and a fill
+reads them again (#156).
+
 ## Boot history
 
 Each boot of a title stopped somewhere; the PR that fixed it is named.
