@@ -141,6 +141,14 @@ card takes the format so (compute programs write them on the console). In a boot
 accesses. The ones left are depth buffers, block-compressed textures and an sRGB one,
 which the host never writes that way.
 
+### Barriers on resources the host does not know (2026-12-03)
+
+The `desc:` line now counts these by why (#81). In the opening sequence to 150 s, A pressed
+at 20 s (run `20261203-121011`), all 3,195 were on title buffers. Title buffers live in
+`mem`'s card copy, which has its own barrier between the works that write and then use
+it (`barrier::title_memory_between`), so these are dropped as expected and no longer
+warned of. No barrier named a texture that was released, refused or never told.
+
 ## Boot history
 
 Each boot of a title stopped somewhere; the PR that fixed it is named.
